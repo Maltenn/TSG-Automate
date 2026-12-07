@@ -28,6 +28,7 @@ import threading
 import subprocess
 import json
 import re
+import html as _html
 from dataclasses import dataclass
 
 try:
@@ -900,85 +901,347 @@ class PMNumberEntryDialog(QtWidgets.QDialog):
 
 
 # --- Review dialog (used when the vendor browser is hidden) -------------------
-class ReviewOrderDialog(QtWidgets.QDialog):
-    """Shows what a vendor script is about to submit: the facts it read off the
-    checkout page plus a screenshot.  Returns 'submit', 'skip' or 'later'."""
+def _review_po_files(pdf_dir: str, client_po: str):
+    """(pdf path, csv path) of a client PO in the pdfs folder; '' when missing."""
+    po = re.sub(r"\D", "", str(client_po or ""))
+    if not po or not pdf_dir or not os.path.isdir(pdf_dir):
+        return "", ""
+    pdf = csv_path = ""
+    try:
+        names = sorted(os.listdir(pdf_dir))
+    except OSError:
+        return "", ""
+    for name in names:
+        low = name.lower()
+        if po not in name:
+            continue
+        if low.endswith(".pdf") and not pdf:
+            pdf = os.path.join(pdf_dir, name)
+        elif low == po + ".csv":
+            csv_path = os.path.join(pdf_dir, name)
+    return pdf, csv_path
 
-    def __init__(self, summary: dict, parent=None):
+
+def _review_po_data(csv_path: str) -> dict:
+    """What the PO itself says, from the extract's CSV: ship-to and lines."""
+    out = {"lines": [], "ship": {}}
+    if not csv_path or not os.path.isfile(csv_path):
+        return out
+    import csv
+    try:
+        with open(csv_path, newline="", encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+    except Exception:
+        return out
+    for r in rows:
+        size = " x ".join(s for s in (str(r.get("size1") or "").strip(),
+                                      str(r.get("size2") or "").strip()) if s)
+        out["lines"].append({"item": str(r.get("productId") or "").strip(), "size": size,
+                             "qty": str(r.get("qty") or "").strip()})
+    if rows:
+        r = rows[0]
+        out["ship"] = {k: str(r.get(k) or "").strip() for k in (
+            "shipToCompany", "shipToAttention", "shipToStreet", "shipToCity", "shipToState", "shipToZip")}
+    return out
+
+
+def _review_address_checks(ship: dict, vendor_ship_to: str):
+    """[(label, ok)] — does the vendor's ship-to carry the PO's ZIP and house number?"""
+    checks = []
+    text = str(vendor_ship_to or "")
+    if not ship or not text.strip():
+        return checks
+    zip5 = re.sub(r"\D", "", ship.get("shipToZip", ""))[:5]
+    if zip5:
+        checks.append((f"ZIP {zip5}", zip5 in text))
+    m = re.match(r"\s*(\d+)", ship.get("shipToStreet", ""))
+    if m:
+        checks.append((f"street number {m.group(1)}", re.search(r"\b" + m.group(1) + r"\b", text) is not None))
+    return checks
+
+
+def _review_match_lines(vendor_lines, po_lines):
+    """Pair the lines a vendor script is ordering with the lines of the PO.
+
+    Returns (rows, leftover): rows are {'item', 'size', 'qty', 'match', 'note'}
+    with match 'yes' (same item and size as a PO line, same quantity), 'qty'
+    (same item and size, another quantity), 'guess' (a UPC-only line paired
+    with a PO line by quantity) or '' (nothing on the PO to pair it with);
+    leftover are the PO lines no vendor line was paired with."""
+    alias = {"SML": "S", "SMALL": "S", "MED": "M", "MEDIUM": "M", "LRG": "L", "LARGE": "L", "XLG": "XL",
+             "XXL": "2XL", "2X": "2XL", "XXXL": "3XL", "3X": "3XL", "XXXXL": "4XL", "4X": "4XL"}
+
+    def norm(text):
+        parts = re.findall(r"[A-Z0-9]+", str(text or "").upper())
+        return "".join(alias.get(x, x) for x in parts)
+
+    def qty_of(line):
+        try:
+            return int(float(str(line.get("qty", "")).strip()))
+        except ValueError:
+            return None
+
+    free = list(range(len(po_lines)))
+    rows = []
+    for vl in vendor_lines:
+        code, vsize = norm(vl.get("item")), norm(vl.get("size"))
+        hit = None
+        for i in free:
+            pid, psize = norm(po_lines[i].get("item")), norm(po_lines[i].get("size"))
+            if not pid or pid not in code:
+                continue
+            rest = code.split(pid, 1)[1]
+            if (vsize and vsize == psize) or (not vsize and rest == psize) or (not vsize and not psize):
+                hit = i
+                break
+        if hit is None:
+            rows.append({"item": str(vl.get("item", "")), "size": str(vl.get("size", "")),
+                         "qty": vl.get("qty", ""), "match": "", "note": "", "_code": code})
+            continue
+        free.remove(hit)
+        pl = po_lines[hit]
+        same = qty_of(vl) is not None and qty_of(vl) == qty_of(pl)
+        rows.append({"item": pl.get("item", ""), "size": pl.get("size", ""), "qty": vl.get("qty", ""),
+                     "match": "yes" if same else "qty",
+                     "note": "✔ on the PO" if same else f"✘ the PO says {pl.get('qty', '?')}"})
+    # UPC-only lines (Ariat) cannot be matched by code: pair them with the PO
+    # lines that are left when the quantities line up one for one.
+    loose = [r for r in rows if not r["match"]]
+    if loose and len(loose) == len(free) and all(r["_code"].isdigit() and not r["size"] for r in loose) and \
+            sorted(str(qty_of(r)) for r in loose) == sorted(str(qty_of(po_lines[i])) for i in free):
+        for r in loose:
+            i = next(j for j in free if qty_of(po_lines[j]) == qty_of(r))
+            free.remove(i)
+            r.update({"note": f"≈ UPC {r['item']}, matched to the PO by quantity", "match": "guess",
+                      "item": po_lines[i].get("item", ""), "size": po_lines[i].get("size", "")})
+    for r in rows:
+        if not r["match"]:
+            if r["_code"].isdigit() and len(r["_code"]) >= 11:
+                r["item"] = "UPC " + r["item"]
+            r["note"] = "not matched to a PO line"
+        r.pop("_code", None)
+    return rows, [po_lines[i] for i in free]
+
+
+def _review_pdf_pages(pdf_path: str, width: int, max_pages: int = 6):
+    """The PO's pages as QImages, 'width' pixels wide (empty when it cannot be read)."""
+    pages = []
+    if not pdf_path or not os.path.isfile(pdf_path):
+        return pages
+    try:
+        from PySide6 import QtCore as _qc
+        from PySide6.QtPdf import QPdfDocument
+        doc = QPdfDocument(None)
+        doc.load(pdf_path)
+        for i in range(min(doc.pageCount(), max_pages)):
+            pt = doc.pagePointSize(i)
+            if pt.width() <= 0:
+                continue
+            size = _qc.QSize(width, int(width * pt.height() / pt.width()))
+            img = doc.render(i, size)
+            if not img.isNull():
+                # the render has a transparent background: put it on white paper
+                from PySide6 import QtGui as _qg
+                paper = _qg.QImage(img.size(), _qg.QImage.Format_RGB32)
+                paper.fill(Qt.white)
+                painter = _qg.QPainter(paper)
+                painter.drawImage(0, 0, img)
+                painter.end()
+                pages.append(paper)
+        doc.close()
+    except Exception:
+        pages = []
+    return pages
+
+
+class ReviewOrderDialog(QtWidgets.QDialog):
+    """Side-by-side review of one vendor order: the customer's original PO on
+    the left; what is being ordered and where it is going on the right, with
+    the vendor's checkout page underneath.  Returns 'submit', 'skip' or 'later'."""
+
+    GOOD, WARN, BAD, TEXT, DIM, HEAD = "#a6e3a1", "#f9e2af", "#f38ba8", "#cdd6f4", "#9399b2", "#89b4fa"
+
+    def __init__(self, summary: dict, parent=None, pdf_dir: str = ""):
         super().__init__(parent)
+        from PySide6 import QtGui
         self.choice = "later"
         vendor = str(summary.get("vendor", "vendor")).title()
         po = str(summary.get("po", ""))
+        client_po = str(summary.get("client_po") or "").strip()
         self.setWindowTitle(f"Review {vendor} order — PO {po}")
-        self.resize(760, 720)
-        v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(16, 16, 16, 14)
-        v.setSpacing(10)
+        self.resize(1320, 840)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        pdf_path, csv_path = _review_po_files(pdf_dir, client_po)
+        po_data = _review_po_data(csv_path)
+        ship = po_data["ship"]
 
-        head = QtWidgets.QLabel(f"{vendor} order ready to submit — PO {po}")
-        head.setStyleSheet("font-size: 12pt; font-weight: 600; color: #89b4fa;")
-        v.addWidget(head)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        head = QtWidgets.QLabel(f"{vendor} order ready to submit   ·   Customer PO {client_po or '?'}"
+                                f"   ·   Our PO {po}")
+        head.setStyleSheet(f"font-size: 13pt; font-weight: 600; color: {self.HEAD};")
+        root.addWidget(head)
 
         blocked = str(summary.get("blocked") or "").strip()
         if blocked:
-            warn = QtWidgets.QLabel("⛔  Not ready to submit: " + blocked)
-            warn.setWordWrap(True)
-            warn.setStyleSheet("color: #f38ba8; font-weight: 600;")
-            v.addWidget(warn)
+            root.addWidget(self._banner("⛔  Not ready to submit: " + blocked, self.BAD))
         for w in (summary.get("warnings") or []):
-            lab = QtWidgets.QLabel("⚠  " + str(w))
-            lab.setWordWrap(True)
-            lab.setStyleSheet("color: #f9e2af;")
-            v.addWidget(lab)
+            root.addWidget(self._banner("⚠  " + str(w), self.WARN))
 
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(6)
+        split = QtWidgets.QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        root.addWidget(split, 1)
 
-        def row(label, key, fallback=""):
-            val = str(summary.get(key) or fallback).strip()
-            if not val:
-                return
-            lab = QtWidgets.QLabel(val)
-            lab.setWordWrap(True)
-            lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            lab.setStyleSheet("color: #cdd6f4;")
-            form.addRow(label, lab)
+        # ---- left: the original PO -------------------------------------------
+        left = QtWidgets.QWidget()
+        lv = QtWidgets.QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 6, 0)
+        lv.setSpacing(6)
+        lv.addWidget(self._title("ORIGINAL PO"))
+        po_area = QtWidgets.QScrollArea()
+        po_area.setWidgetResizable(True)
+        holder = QtWidgets.QWidget()
+        hv = QtWidgets.QVBoxLayout(holder)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.setSpacing(8)
+        pages = _review_pdf_pages(pdf_path, 1100)
+        self._po_labels = []
+        for img in pages:
+            lab = QtWidgets.QLabel()
+            lab.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+            lab._pix = QtGui.QPixmap.fromImage(img)
+            self._po_labels.append(lab)
+            hv.addWidget(lab)
+        if not pages:
+            why = ("The PO's PDF was not found in the pdfs folder." if not pdf_path
+                   else "The PO's PDF could not be displayed.")
+            miss = QtWidgets.QLabel(why + "\nCompare against the PO yourself before submitting.")
+            miss.setStyleSheet(f"color: {self.WARN};")
+            miss.setAlignment(Qt.AlignCenter)
+            miss.setWordWrap(True)
+            hv.addWidget(miss)
+        hv.addStretch(1)
+        po_area.setWidget(holder)
+        self._po_area = po_area
+        lv.addWidget(po_area, 1)
+        split.addWidget(left)
 
-        row("Client PO", "client_po")
+        # ---- right: what is ordered, where it goes -----------------------------
+        right = QtWidgets.QWidget()
+        rv = QtWidgets.QVBoxLayout(right)
+        rv.setContentsMargins(6, 0, 0, 0)
+        rv.setSpacing(8)
+
+        rv.addWidget(self._title("SHIPPING TO"))
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(2)
+        grid.addWidget(self._small("On the PO"), 0, 0)
+        grid.addWidget(self._small(f"On the {vendor} order"), 0, 1)
+        po_addr = "\n".join(x for x in (
+            ship.get("shipToCompany", ""), ship.get("shipToAttention", ""), ship.get("shipToStreet", ""),
+            " ".join(y for y in (ship.get("shipToCity", "") + ("," if ship.get("shipToCity") else ""),
+                                 ship.get("shipToState", ""), ship.get("shipToZip", "")) if y)) if x)
+        vendor_addr = str(summary.get("ship_to") or "").strip()
+        grid.addWidget(self._value(po_addr or "(not read from the PO)"), 1, 0)
+        grid.addWidget(self._value(self._wrap_address(vendor_addr) or "(not read from the order)"), 1, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        rv.addLayout(grid)
+        checks = _review_address_checks(ship, vendor_addr)
+        if checks:
+            bits = [f"<span style='color:{self.GOOD if ok else self.BAD}'>{'✔' if ok else '✘'} {_html.escape(lbl)}"
+                    f"{'' if ok else ' is NOT on the order'}</span>" for lbl, ok in checks]
+            chk = QtWidgets.QLabel("&nbsp;&nbsp;&nbsp;".join(bits))
+            chk.setTextFormat(Qt.RichText)
+            rv.addWidget(chk)
+
+        vendor_lines = [ln for ln in (summary.get("lines") or []) if isinstance(ln, dict)]
+        own_lines = bool(vendor_lines)
+        if own_lines:
+            lines, leftover = _review_match_lines(vendor_lines, po_data["lines"])
+        else:
+            lines, leftover = [dict(ln, match="", note="") for ln in po_data["lines"]], []
+        self.review_rows, self.review_leftover = lines, leftover     # (read by the tests)
+        rv.addWidget(self._title(f"BEING ORDERED FROM {vendor.upper()}" if own_lines else "ITEMS ON THE PO"))
+        if lines:
+            from PySide6 import QtGui as _qg
+            keys = ("item", "size", "qty", "note") if own_lines else ("item", "size", "qty")
+            table = QtWidgets.QTableWidget(len(lines), len(keys))
+            table.setHorizontalHeaderLabels(["Item", "Size", "Qty", "Against the PO"][:len(keys)])
+            table.verticalHeader().setVisible(False)
+            table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+            table.setFocusPolicy(Qt.NoFocus)
+            tint = {"yes": self.GOOD, "qty": self.BAD, "guess": self.WARN, "": self.WARN}
+            for i, ln in enumerate(lines):
+                for j, key in enumerate(keys):
+                    it = QtWidgets.QTableWidgetItem(str(ln.get(key, "")))
+                    if key == "qty":
+                        it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if key == "note":
+                        it.setForeground(_qg.QColor(tint.get(ln.get("match", ""), self.TEXT)))
+                    table.setItem(i, j, it)
+            hh = table.horizontalHeader()
+            hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch if not own_lines
+                                    else QtWidgets.QHeaderView.ResizeToContents)
+            hh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+            hh.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+            if own_lines:
+                hh.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
+            table.setMaximumHeight(min(34 + 30 * len(lines), 220))
+            rv.addWidget(table)
+            if not own_lines:
+                rv.addWidget(self._small("Every line of the PO. A PO split between vendors shows the "
+                                         "other vendors' lines here too."))
+            elif leftover:
+                rest = ";  ".join(f"{ln.get('item', '')} {ln.get('size', '')} ×{ln.get('qty', '')}".replace("  ", " ")
+                                  for ln in leftover)
+                rv.addWidget(self._small("PO lines that are not in this order (another vendor's, or not "
+                                         "ordered): " + rest))
+
         units = str(summary.get("units") or "").strip()
         expected = str(summary.get("expected_units") or "").strip()
+        facts = QtWidgets.QFormLayout()
+        facts.setSpacing(5)
         if units or expected:
-            text = units or "?"
+            same = bool(units) and units == expected
+            colour = self.GOOD if same else (self.TEXT if not expected else self.BAD)
+            text = f"{units or '?'} on the order"
             if expected:
-                text += f"   (upload file: {expected})"
-            lab = QtWidgets.QLabel(text)
-            lab.setStyleSheet("color: #cdd6f4;")
-            form.addRow("Units", lab)
-        row("Items", "items")
-        row("Total", "total")
-        row("Ship to", "ship_to")
-        row("Ship via", "ship_via")
-        row("PO on the order", "po_field")
-        row("Cancel date", "cancel_date")
-        v.addLayout(form)
+                text += f"   {'✔' if same else '✘'}   {expected} in the upload file"
+            facts.addRow("Units", self._value(text, colour))
+        for label, key in (("Total", "total"), ("Ship via", "ship_via"),
+                           ("Shipper number", "shipper_number"),
+                           ("PO on the order", "po_field"), ("Cancel date", "cancel_date")):
+            val = str(summary.get(key) or "").strip()
+            if val:
+                facts.addRow(label, self._value(val))
+        rv.addLayout(facts)
 
         shot = str(summary.get("screenshot") or "")
-        if shot and os.path.isfile(shot):
-            from PySide6 import QtGui
-            pix = QtGui.QPixmap(shot)
-            if not pix.isNull():
-                if pix.width() > 700:
-                    pix = pix.scaledToWidth(700, Qt.SmoothTransformation)
-                img = QtWidgets.QLabel()
-                img.setPixmap(pix)
-                img.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
-                area = QtWidgets.QScrollArea()
-                area.setWidget(img)
-                area.setWidgetResizable(False)
-                area.setMinimumHeight(260)
-                v.addWidget(area, 1)
+        pix = QtGui.QPixmap(shot) if shot and os.path.isfile(shot) else QtGui.QPixmap()
+        if not pix.isNull():
+            rv.addWidget(self._title(f"{vendor.upper()} CHECKOUT PAGE"))
+            self._shot_label = QtWidgets.QLabel()
+            self._shot_label._pix = pix
+            self._shot_label.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+            area = QtWidgets.QScrollArea()
+            area.setWidgetResizable(True)
+            area.setWidget(self._shot_label)
+            area.setMinimumHeight(200)
+            self._shot_area = area
+            rv.addWidget(area, 1)
         else:
-            v.addStretch(1)
+            self._shot_label = None
+            rv.addStretch(1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setSizes([660, 660])
+        split.splitterMoved.connect(lambda *_: self._fit_images())
 
         btns = QtWidgets.QHBoxLayout()
         btn_later = QtWidgets.QPushButton("Decide later")
@@ -995,11 +1258,66 @@ class ReviewOrderDialog(QtWidgets.QDialog):
         btns.addStretch(1)
         btns.addWidget(btn_skip)
         btns.addWidget(btn_submit)
-        v.addLayout(btns)
+        root.addLayout(btns)
 
         btn_later.clicked.connect(lambda: self._pick("later"))
         btn_skip.clicked.connect(lambda: self._pick("skip"))
         btn_submit.clicked.connect(lambda: self._pick("submit"))
+
+    # -- small builders ---------------------------------------------------------
+    def _title(self, text):
+        lab = QtWidgets.QLabel(text)
+        lab.setStyleSheet(f"color: {self.DIM}; font-size: 8pt; font-weight: 600; letter-spacing: 1px;")
+        return lab
+
+    def _small(self, text):
+        lab = QtWidgets.QLabel(text)
+        lab.setWordWrap(True)
+        lab.setStyleSheet(f"color: {self.DIM}; font-size: 8pt;")
+        return lab
+
+    def _value(self, text, colour=None):
+        lab = QtWidgets.QLabel(text)
+        lab.setWordWrap(True)
+        lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lab.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        lab.setStyleSheet(f"color: {colour or self.TEXT}; font-size: 10pt;")
+        return lab
+
+    def _banner(self, text, colour):
+        lab = QtWidgets.QLabel(text)
+        lab.setWordWrap(True)
+        lab.setStyleSheet(f"color: {colour}; font-weight: 600;")
+        return lab
+
+    @staticmethod
+    def _wrap_address(text):
+        """One address per line where the vendor gave it as one long string."""
+        text = str(text or "").strip()
+        if "\n" in text:
+            return text
+        parts = [p.strip() for p in re.split(r"\s*[|,]\s*", text) if p.strip()]
+        if len(parts) < 3:
+            return text
+        return "\n".join(parts[:-2] + [", ".join(parts[-2:])])
+
+    def _fit_images(self):
+        """Scale the PO pages and the checkout picture to the width they have."""
+        w = max(self._po_area.viewport().width() - 4, 200)
+        for lab in self._po_labels:
+            lab.setPixmap(lab._pix.scaledToWidth(min(w, lab._pix.width()), Qt.SmoothTransformation))
+        if self._shot_label is not None:
+            w = max(self._shot_area.viewport().width() - 4, 200)
+            pix = self._shot_label._pix
+            self._shot_label.setPixmap(pix.scaledToWidth(min(w, pix.width()), Qt.SmoothTransformation))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self._fit_images)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_images()
 
     def _pick(self, what):
         self.choice = what
@@ -2505,7 +2823,7 @@ class MainWindow(QtWidgets.QMainWindow):
         pr = self.pending_review
         if not pr or self._review_dialog is not None:
             return
-        dlg = ReviewOrderDialog(pr["summary"], self)
+        dlg = ReviewOrderDialog(pr["summary"], self, pdf_dir=self.paths()["pdfs"])
         self._review_dialog = dlg
         try:
             dlg.exec()

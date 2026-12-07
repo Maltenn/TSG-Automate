@@ -5,7 +5,7 @@
     {
       "name": "tsg_automate_app.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/tsg_automate_app.py",
-      "sha256": "a71561f4208646966f88ad473960fd624db9b5e534e2ca2b06ba7f8262acdf02"
+      "sha256": "47656c2616f66870841e8cf938f6fc1354267df5540548f3c24c276fa6b528f0"
     },
     {
       "name": "app_updater.py",
@@ -40,17 +40,17 @@
     {
       "name": "PMtoWRG.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/PMtoWRG.py",
-      "sha256": "fd06c6c38bcef5aa49673a9f4110bfbbc53d0ff5ab982fc2b2d7b3a3d052f6ef"
+      "sha256": "d6b978d04a1746420f9c7131aa22885b385c8cdb85089c5b1a2a4f5046163b22"
     },
     {
       "name": "PMtoARIAT.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/PMtoARIAT.py",
-      "sha256": "5bcdb764112d8150caf94e3c74deecc1d4af1b94c6a4fd70cdd30e71643631c8"
+      "sha256": "0804354e24fe5c6ea4bb2453b3ef4a5fdcef24961e5d86bbfc5350736c5162bb"
     },
     {
       "name": "PMtoPropper.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/PMtoPropper.py",
-      "sha256": "39f869474ad2a3bede2af3d103d1efe45f91f8807c8eaecf0222451c3e3de98b"
+      "sha256": "45978696cc48a31ba68d0a0614a4d7ac4dd7bfd8e38a37047356f5ae164061de"
     },
     {
       "name": "GetOrderId.py",
@@ -65,7 +65,7 @@
     {
       "name": "tsg_common.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/tsg_common.py",
-      "sha256": "f75cd80c1dabab4ec21f807f94d02358aaa05eb3e8d52e27b588a668bd7e3182"
+      "sha256": "a0e903e8c5a79bde38c3362536e85b52ad9ab26008fde93bcb81d31b1d0880e8"
     },
     {
       "name": "VerifyOrders.py",
@@ -81,6 +81,11 @@
       "name": "debug_inspect.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/debug_inspect.py",
       "sha256": "74b378ba03cf779bfab6a52208450a62bc48047956f04bda0fb155a9d73bd300"
+    },
+    {
+      "name": "ariat_upc_map.json.gz",
+      "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/ariat_upc_map.json.gz",
+      "sha256": "6ae7718b4a84925310d09cc0bf1172854bad1be21ccd6db447d36db4a0294daa"
     }
   ]
 }

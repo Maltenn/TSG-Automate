@@ -69,6 +69,9 @@ FILE_NAMES = [
     # Optional live-debugging helper (nothing imports it; used manually with
     # TSG_DEBUG=1 runs).  Needs `requests` + `websocket-client` if actually run.
     "debug_inspect.py",
+    # Added 2026-12-07: Ariat UPC -> style / size table for the review window
+    # (display only; the scripts work without it and then show the bare UPC).
+    "ariat_upc_map.json.gz",
     # Add more files here as needed:
     # "SomeNewScript.py",
 ]

@@ -953,6 +953,86 @@ def debug_dump(driver, workspace: str, vendor: str, name: str = "error") -> str:
         return ""
 
 
+ARIAT_UPC_FILE = "ariat_upc_map.json.gz"
+_ARIAT_UPC = {"loaded": False, "map": {}, "pulled_at": ""}
+
+
+def ariat_upc_info(upc: str) -> dict:
+    """What an Ariat UPC is, from the table next to the scripts:
+    {'style', 'size', 'colour', 'name'} — or {} when the UPC (or the table) is
+    not there.  The table is built from Ariat's catalog; it is for DISPLAY in
+    the review window only and never decides what is ordered."""
+    if not _ARIAT_UPC["loaded"]:
+        _ARIAT_UPC["loaded"] = True
+        try:
+            import gzip
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ARIAT_UPC_FILE)
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                blob = json.load(fh)
+            _ARIAT_UPC["pulled_at"] = str(blob.get("pulled_at") or "")
+            flat = {}
+            for style, rec in (blob.get("styles") or {}).items():
+                for code, size in (rec.get("u") or {}).items():
+                    flat[code] = (style, size, rec.get("c", ""), rec.get("n", ""))
+            _ARIAT_UPC["map"] = flat
+        except Exception:       # noqa: BLE001 — no table: the review shows the UPC itself
+            _ARIAT_UPC["map"] = {}
+    digits = "".join(ch for ch in str(upc or "") if ch.isdigit())
+    hit = None
+    for cand in (digits, digits.zfill(12), digits.lstrip("0")):
+        hit = _ARIAT_UPC["map"].get(cand)
+        if hit:
+            break
+    if not hit:
+        return {}
+    style, size, colour, name = hit
+    return {"style": style, "size": " x ".join(x for x in str(size).split("|") if x),
+            "colour": colour, "name": name}
+
+
+def upload_lines(path: str) -> list:
+    """The lines of a vendor upload file for the review window:
+    [{'item': code, 'size': 'W x L' or '', 'qty': n}].  The code is the file's
+    item number / SKU / UPC.  Never raises — an unreadable file gives []."""
+    try:
+        import pandas as pd
+        if str(path).lower().endswith(".csv"):
+            df = pd.read_csv(path, dtype=str, encoding="utf-8-sig")
+        else:
+            df = pd.read_excel(path, dtype=str)
+        cols = {str(c).strip().lower(): c for c in df.columns}
+        code = next((cols[k] for k in ("item_number", "sku", "upc") if k in cols), None)
+        qty = next((cols[k] for k in ("units", "qty", "quantity") if k in cols), None)
+        if code is None or qty is None:
+            return []
+        out = []
+        for _, row in df.iterrows():
+            item = str(row.get(code) or "").strip().strip('"')
+            if not item or item.lower() == "nan":
+                continue
+            dims = []
+            for k in ("dim1", "dim2"):
+                v = str(row.get(cols[k]) or "").strip() if k in cols else ""
+                if v and v.lower() != "nan":
+                    dims.append(v)
+            q = str(row.get(qty) or "").strip().strip('"')
+            line = {"item": item, "size": " x ".join(dims), "qty": int(float(q)) if q.replace(".", "", 1).isdigit() else q}
+            if code != cols.get("upc") and "upc" in cols:
+                u = str(row.get(cols["upc"]) or "").strip()
+                if u and u.lower() != "nan":
+                    line["upc"] = u
+            elif code == cols.get("upc"):
+                # a UPC-only file (Ariat): say which style and size the UPC is
+                info = ariat_upc_info(item)
+                if info:
+                    line.update({"item": info["style"], "size": info["size"], "upc": item,
+                                 "desc": ", ".join(x for x in (info["name"], info["colour"]) if x)})
+            out.append(line)
+        return out
+    except Exception:       # noqa: BLE001 — the lines are for display only
+        return []
+
+
 def review_screenshot(driver, workspace: str, vendor: str, po: str, element=None) -> str:
     """Screenshot shown to the reviewer: the given element (a WebElement) on its
     own, or else the top of the page as the browser shows it.

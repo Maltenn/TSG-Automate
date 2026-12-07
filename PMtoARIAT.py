@@ -2064,6 +2064,7 @@ ALLOW_BACKORDER_ENV = "TSG_ARIAT_ALLOW_BACKORDER"
 # The order being worked on (column-G text and client PO), so the opt-in can
 # name single POs: approved back orders and a new batch can share one run.
 _CURRENT_ORDER_POS = set()
+_REVIEW_LINES = []      # the upload file's lines for the order in hand (shown in the review window)
 
 
 def _backorder_allowed_pos() -> set:
@@ -3402,6 +3403,7 @@ def review_and_submit(driver, po_number: str, client_po: str, expected_units: in
             "po_field": snap.get("po", ""),
             "cancel_date": snap.get("cancel_date", ""),
             "ship_via": snap.get("ship_via", ""),
+            "lines": list(_REVIEW_LINES),
             "warnings": warnings,
             "blocked": blocked,
             "browser_mode": tc.BROWSER_MODE,
@@ -3694,6 +3696,7 @@ def process_order(session, order: dict, report) -> None:
     print(f"\n=== ARIAT ORDER START: PO={po}  UploadID={order['order_no']} ===")
     _CURRENT_ORDER_POS.clear()
     _CURRENT_ORDER_POS.update(x for x in (coerce_str(po).strip(), coerce_str(client_po).strip()) if x)
+    del _REVIEW_LINES[:]
 
     # Look at the record again at the moment of placing: the pre-flight read it
     # once, but the sheet can list the same PO on two rows, and an earlier row
@@ -3737,6 +3740,7 @@ def process_order(session, order: dict, report) -> None:
                    f"upload file {os.path.basename(upload_path)} has no quantities", seconds=time.time() - t0)
         return
     print(f"[INFO] Using upload file: {upload_path}")
+    _REVIEW_LINES.extend(tc.upload_lines(upload_path))
     print(f"[INFO] Upload file contains {expected_units} unit(s).")
 
     last_err = None

@@ -1279,6 +1279,9 @@ def _wait_for_overlay_gone(driver, timeout: int = 20) -> None:
         time.sleep(0.3)
 
 
+_SHIPPER_ENTERED = {"number": ""}    # read back from the field on the shipping step, for the review
+
+
 def _do_fill_shipping_method(driver) -> None:
     """Select FedEx Ground and enter the account number; confirm both stuck."""
     wait = WebDriverWait(driver, WAIT_LONG)
@@ -1299,6 +1302,7 @@ def _do_fill_shipping_method(driver) -> None:
     acct_input.send_keys(ACCOUNT_NUMBER)
     if (acct_input.get_attribute("value") or "").strip() != ACCOUNT_NUMBER:
         raise RuntimeError("The shipper account number field did not keep the number.")
+    _SHIPPER_ENTERED["number"] = (acct_input.get_attribute("value") or "").strip()
     log(f"[INFO] Entered account number: {ACCOUNT_NUMBER}")
 
 
@@ -1655,9 +1659,11 @@ def review_and_submit(driver, po_number: str, client_po: str, expected_items: di
             "expected_units": units,
             "units": str(units) if not blocked else "",
             "items": ", ".join(f"{k} x{v}" for k, v in expected_items.items()),
+            "lines": [{"item": k, "size": "", "qty": v} for k, v in expected_items.items()],
             "total": snap["total"],
             "ship_to": snap["ship_to"],
             "ship_via": snap["ship_via"],
+            "shipper_number": _SHIPPER_ENTERED["number"],
             "po_field": snap["po_field"],
             "warnings": [],
             "blocked": blocked,

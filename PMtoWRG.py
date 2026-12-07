@@ -1533,6 +1533,7 @@ def fill_drop_ship_form(driver, shipto_data: dict):
 # to the drop-ship form.
 
 _ADDRESS_NOTES = []     # warnings for the order being submitted (read by process_order)
+_REVIEW_CTX = {}        # the order in hand, for the review pause: po, client_po, expected_units, lines
 
 
 class AddressChangeRefused(tc.OrderAbort):
@@ -1748,11 +1749,58 @@ def check_usps_suggestion(driver) -> None:
         log(f"[WARN] ADDRESS CHANGED BY USPS ({', '.join(changes)}): {note}")
         _ADDRESS_NOTES.append(note)
         return
+    # A big change (another state, or ZIP and city both different): a person
+    # decides with the PO next to it.  (Marco 2026-12-07: no review pause for a
+    # ZIP correction or a minor change — those are the 'warn' case above.)
+    if review_address_change(driver, old, new, changes):
+        note = (f"Wrangler/USPS changed the ship-to: {old} -> {new} — accepted at the review; correct the "
+                "shop order/PM if the PO was wrong")
+        log(f"[WARN] ADDRESS CHANGED BY USPS ({', '.join(changes)}), accepted at the review: {note}")
+        _ADDRESS_NOTES.append(note)
+        return
     _cancel_address_popup(driver)
     what = ", ".join(changes) or "the address"
     raise AddressChangeRefused(
         f"Wrangler/USPS wanted to change the ship-to too much to accept unseen ({what}): {old} -> {new}. "
         "Order NOT submitted — check the address on the PO and place this order by hand.")
+
+
+def review_address_change(driver, old: str, new: str, changes) -> bool:
+    """A USPS change too big to accept unseen is shown to a person, with the PO
+    next to it, before Continue is pressed.  Returns True when the reviewer
+    says submit; cancels the popup and raises AddressChangeRefused when they
+    skip the order or nobody can be asked.  Returns False (nothing asked) when
+    there is no order in hand (_REVIEW_CTX empty)."""
+    po = str(_REVIEW_CTX.get("po") or "").strip()
+    if not po:
+        return False
+    units = _REVIEW_CTX.get("expected_units", "")
+    who = [x for x in (_REVIEW_CTX.get("company"), _REVIEW_CTX.get("attention")) if x]
+    summary = {
+        "client_po": _REVIEW_CTX.get("client_po", ""),
+        "expected_units": units,
+        "units": str(units),            # the pad was checked against the upload file before Submit Order
+        "ship_to": "\n".join(who + [new]),
+        "ship_to_entered": old,
+        "po_field": po,
+        "lines": list(_REVIEW_CTX.get("lines") or []),
+        "warnings": [f"USPS changed the ship-to ({', '.join(changes) or 'address'}). "
+                     f"Entered: {old}.  USPS suggests: {new}.  Submitting uses the USPS address."],
+        "blocked": "",
+        "browser_mode": tc.BROWSER_MODE,
+        "screenshot": tc.review_screenshot(driver, WORKSPACE_DIR, "wrangler", po),
+    }
+    log(f"[REVIEW] PO {po}: USPS changed the ship-to — waiting for a person to look at it.")
+    decision, _ = tc.ask_review("wrangler", po, summary)
+    if decision == "submit":
+        log(f"[INFO] PO {po}: the reviewer accepted the USPS address.")
+        return True
+    _cancel_address_popup(driver)
+    why = ("was skipped at the review" if decision == "skip"
+           else "could not be shown to a person (no input)")
+    raise AddressChangeRefused(
+        f"Wrangler/USPS wanted to change the ship-to ({', '.join(changes) or 'the address'}): {old} -> {new}, "
+        f"and the order {why}. Order NOT submitted — check the address on the PO and place this order by hand.")
 
 
 def handle_address_verification_popup(driver, timeout=10):
@@ -2459,6 +2507,11 @@ def process_order(session, order: dict, report) -> None:
         return
     expected_units = expected_units_from_upload_file(upload_path)
     log(f"[INFO] Upload file {os.path.basename(upload_path)} expects {expected_units} unit(s).")
+    _REVIEW_CTX.clear()
+    _REVIEW_CTX.update({"po": draft_name, "client_po": client_po, "expected_units": expected_units,
+                        "lines": tc.upload_lines(upload_path),
+                        "company": str(shipto_data.get("company") or "").strip(),
+                        "attention": str(shipto_data.get("attention") or "").strip()})
     if expected_units <= 0:
         report.add(draft_name, client_po, "failed",
                    f"could not read quantities from {os.path.basename(upload_path)}",
