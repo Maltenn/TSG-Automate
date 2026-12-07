@@ -5,7 +5,7 @@
     {
       "name": "tsg_automate_app.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/tsg_automate_app.py",
-      "sha256": "47656c2616f66870841e8cf938f6fc1354267df5540548f3c24c276fa6b528f0"
+      "sha256": "61ad5075bca3644755263348ad97a6949b4573534e4383fcf347e45f4feb33ee"
     },
     {
       "name": "app_updater.py",
@@ -20,7 +20,7 @@
     {
       "name": "BroberryShop.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/BroberryShop.py",
-      "sha256": "9361bea81f85aa3da1fb2081ff38c713e87c543065fe9dd1fc7516f2a178b9bc"
+      "sha256": "ff40867f709e4f4af3e53d3de16bcd021ab321472003c2eba80eba5bb7bea61e"
     },
     {
       "name": "BroberryShop_Backorders.py",
@@ -45,7 +45,7 @@
     {
       "name": "PMtoARIAT.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/PMtoARIAT.py",
-      "sha256": "0804354e24fe5c6ea4bb2453b3ef4a5fdcef24961e5d86bbfc5350736c5162bb"
+      "sha256": "779b375fbc669e8c33632efce3cf6054b47ead87bfb230e1400d6810dccf1576"
     },
     {
       "name": "PMtoPropper.py",
@@ -86,6 +86,11 @@
       "name": "ariat_upc_map.json.gz",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/ariat_upc_map.json.gz",
       "sha256": "6ae7718b4a84925310d09cc0bf1172854bad1be21ccd6db447d36db4a0294daa"
+    },
+    {
+      "name": "tsg_backorders.py",
+      "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/tsg_backorders.py",
+      "sha256": "bd9d54db5eeba31ca7fcce00c7a5ae55a161323c951394d8b0ada6aae2ca9fe4"
     }
   ]
 }

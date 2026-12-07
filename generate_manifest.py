@@ -72,6 +72,9 @@ FILE_NAMES = [
     # Added 2026-12-07: Ariat UPC -> style / size table for the review window
     # (display only; the scripts work without it and then show the bare UPC).
     "ariat_upc_map.json.gz",
+    # Added 2026-12-07: the stored back-order list (Back Orders window, approved
+    # back orders, ready-to-paste customer e-mails).
+    "tsg_backorders.py",
     # Add more files here as needed:
     # "SomeNewScript.py",
 ]

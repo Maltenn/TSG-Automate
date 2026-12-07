@@ -11,6 +11,10 @@ from openpyxl import load_workbook
 
 import tsg_runlog
 import tsg_common as tc
+try:
+    import tsg_backorders as _bo        # the stored back-order list (display + approvals)
+except Exception:                       # noqa: BLE001 — missing: a hold is reported in the log only
+    _bo = None
 
 # Make stdout/stderr robust to non-UTF-8 consoles (e.g. Windows cp1252 when this
 # script is launched standalone or with its output redirected).  Without this a
@@ -3759,6 +3763,7 @@ def process_order(session, order: dict, report) -> None:
 
             if status == "placed":
                 tsg_runlog.record_placed(WORKSPACE_DIR, po, "ariat", order_id)
+                _backorder_list_placed(client_po or po, order_id)
                 if order_id:
                     update_order_id_in_excel(EXCEL_PATH, order["idx"], order_id)
                     print(f"[SUCCESS] Order submitted successfully! Order ID: {order_id}")
@@ -3799,6 +3804,7 @@ def process_order(session, order: dict, report) -> None:
             if late:
                 print(f"[INFO] The confirmation arrived after all: Ariat order {late}.")
                 tsg_runlog.record_placed(WORKSPACE_DIR, po, "ariat", late)
+                _backorder_list_placed(client_po or po, late)
                 update_order_id_in_excel(EXCEL_PATH, order["idx"], late)
                 report.add(po, client_po, "placed", "the confirmation arrived late", late,
                            seconds=time.time() - t0)
@@ -3861,6 +3867,16 @@ def process_order(session, order: dict, report) -> None:
     print(f"=== ARIAT ORDER FAILED: PO={po} ===")
 
 
+def _backorder_list_placed(client_po: str, order_id: str) -> None:
+    """Tell the stored back-order list an approved PO went through (others are left alone)."""
+    if _bo is None:
+        return
+    try:
+        _bo.mark_placed(WORKSPACE_DIR, client_po, "ariat", order_id)
+    except Exception:
+        pass
+
+
 def _hold_backorder(session, po: str, client_po: str, reason: str, report, t0: float) -> None:
     """End an order Ariat could only take as a back order: NOT placed, no
     ledger entry, column M untouched, the draft thrown away exactly like a
@@ -3873,6 +3889,21 @@ def _hold_backorder(session, po: str, client_po: str, reason: str, report, t0: f
         print(f"[WARN] Could not empty the cart after this order: {_short_err(e)} "
               "(the next order's cart guard will).")
     report.add(po, client_po, "skipped", reason, seconds=time.time() - t0)
+    if _bo is not None and not tc.DRY_RUN:
+        try:
+            # Ariat's latest cancel date is its restock date for the quantity + 60 days.
+            restock = ""
+            latest = _latest_offered_iso()
+            if latest:
+                import datetime as _dt
+                restock = (_dt.date.fromisoformat(latest[:10]) - _dt.timedelta(days=60)).strftime("%m/%d/%Y")
+            lines = [{"item": ln.get("item", ""), "size": ln.get("size", ""), "qty": ln.get("qty", ""),
+                      "restock": restock, "kind": "backorder"} for ln in _REVIEW_LINES]
+            if _bo.record_skip(WORKSPACE_DIR, client_po or po, lines, "ariat",
+                               note="held at Ariat's checkout; the shop order and PM number exist"):
+                print(f"[BACK_ORDER_LIST] PO {client_po or po} is on the back-order list (Back Orders in the app).")
+        except Exception as e:
+            print(f"[WARN] PO {po} could not be added to the back-order list: {_short_err(e)}")
     print(f"=== ARIAT ORDER DONE: PO={po} (skipped: back order, {time.time() - t0:.0f}s) ===")
 
 

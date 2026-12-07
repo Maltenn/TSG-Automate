@@ -37,6 +37,10 @@ try:
 except Exception as _e:                 # the app must still open without it
     _runlog = None
     _RUNLOG_ERROR = f"{type(_e).__name__}: {_e}"
+try:
+    import tsg_backorders as _backorders    # the stored back-order list (no Qt)
+except Exception:                       # the app must still open without it
+    _backorders = None
 
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt, Signal, QDir
@@ -1323,6 +1327,197 @@ class ReviewOrderDialog(QtWidgets.QDialog):
         self.choice = what
         self.accept()
 
+# --- Back Orders window ---------------------------------------------------------
+class BackOrdersDialog(QtWidgets.QDialog):
+    """The stored back-order list: what is waiting for the customer, a
+    ready-to-paste e-mail for each PO, and a tick for the ones the customer
+    approved.  choice == 'run' when the user asked to run approved + new orders."""
+
+    COLS = ("Approved", "PO", "Out of stock", "Restock date", "Found", "Status", "E-mail")
+
+    def __init__(self, workspace: str, parent=None, pdf_dir: str = ""):
+        super().__init__(parent)
+        self.ws, self.pdf_dir, self.choice = workspace, pdf_dir, "close"
+        self.setWindowTitle("Back Orders")
+        self.resize(1180, 720)
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(8)
+        head = QtWidgets.QLabel("Orders skipped for a back order")
+        head.setStyleSheet("font-size: 13pt; font-weight: 600; color: #89b4fa;")
+        v.addWidget(head)
+        hint = QtWidgets.QLabel("Tick a PO when the customer approves the back order. The next run places the ticked "
+                                "POs as back orders and still skips any new back order it finds.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9399b2;")
+        v.addWidget(hint)
+
+        self.table = QtWidgets.QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(list(self.COLS))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        hh = self.table.horizontalHeader()
+        for i in range(len(self.COLS)):
+            hh.setSectionResizeMode(i, QtWidgets.QHeaderView.Stretch if i == 2
+                                    else QtWidgets.QHeaderView.ResizeToContents)
+        v.addWidget(self.table, 3)
+
+        self.mail_title = QtWidgets.QLabel("E-MAIL FOR THE CUSTOMER")
+        self.mail_title.setStyleSheet("color: #9399b2; font-size: 8pt; font-weight: 600; letter-spacing: 1px;")
+        v.addWidget(self.mail_title)
+        self.mail_hint = QtWidgets.QLabel("")
+        self.mail_hint.setWordWrap(True)
+        self.mail_hint.setStyleSheet("color: #9399b2;")
+        v.addWidget(self.mail_hint)
+        self.mail = QtWidgets.QPlainTextEdit()
+        self.mail.setReadOnly(True)
+        self.mail.setMinimumHeight(120)
+        v.addWidget(self.mail, 2)
+        self.checks = QtWidgets.QLabel("")
+        self.checks.setWordWrap(True)
+        self.checks.setStyleSheet("color: #f9e2af;")
+        v.addWidget(self.checks)
+
+        row = QtWidgets.QHBoxLayout()
+        self.btn_copy = QtWidgets.QPushButton("📋  Copy e-mail")
+        self.btn_copy.setProperty("btnstyle", "step")
+        self.btn_sent = QtWidgets.QPushButton("Mark as sent")
+        self.btn_sent.setProperty("btnstyle", "util")
+        self.btn_declined = QtWidgets.QPushButton("Customer declined")
+        self.btn_declined.setProperty("btnstyle", "util")
+        self.btn_remove = QtWidgets.QPushButton("Remove from list")
+        self.btn_remove.setProperty("btnstyle", "danger")
+        self.btn_run = QtWidgets.QPushButton("▶  Run approved + new orders")
+        self.btn_run.setProperty("btnstyle", "go")
+        self.btn_close = QtWidgets.QPushButton("Close")
+        self.btn_close.setProperty("btnstyle", "util")
+        for b in (self.btn_copy, self.btn_sent, self.btn_declined, self.btn_remove):
+            b.setAutoDefault(False)
+            row.addWidget(b)
+        row.addStretch(1)
+        for b in (self.btn_close, self.btn_run):
+            b.setAutoDefault(False)
+            row.addWidget(b)
+        v.addLayout(row)
+
+        self.table.itemSelectionChanged.connect(self._show_mail)
+        self.table.itemChanged.connect(self._ticked)
+        self.btn_copy.clicked.connect(self._copy)
+        self.btn_sent.clicked.connect(self._toggle_sent)
+        self.btn_declined.clicked.connect(self._toggle_declined)
+        self.btn_remove.clicked.connect(self._remove)
+        self.btn_close.clicked.connect(self.reject)
+        self.btn_run.clicked.connect(self._run)
+        self.reload()
+
+    # -- data -------------------------------------------------------------------
+    def _orders(self) -> dict:
+        return _backorders.load(self.ws)["orders"] if _backorders is not None else {}
+
+    def reload(self, keep_po: str = "") -> None:
+        orders = self._orders()
+        order = {"waiting": 0, "approved": 1, "declined": 2, "placed": 3}
+        self.pos = sorted(orders, key=lambda k: (order.get(orders[k].get("status"), 9), k))
+        self._loading = True
+        self.table.setRowCount(len(self.pos))
+        for r, po in enumerate(self.pos):
+            rec = orders[po]
+            status = rec.get("status", "waiting")
+            tick = QtWidgets.QTableWidgetItem()
+            if status in ("waiting", "approved"):
+                tick.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                tick.setCheckState(Qt.Checked if status == "approved" else Qt.Unchecked)
+            else:
+                tick.setFlags(Qt.ItemIsSelectable)
+            self.table.setItem(r, 0, tick)
+            lines = rec.get("lines") or []
+            what = ";  ".join(f"{ln.get('item', '')} {ln.get('size', '')} ×{ln.get('qty', '')}" for ln in lines)
+            dates = sorted({ln.get("restock") or "no date" for ln in lines})
+            sent = rec.get("email_sent") or ""
+            mail = ("sent " + sent[:10] + (" — changed since" if rec.get("changed_since_email") else "")) if sent else "not sent"
+            where = {"shop": "shop", "ariat": "Ariat checkout"}.get(rec.get("source"), rec.get("source", ""))
+            for c, text in enumerate((po, what, ", ".join(dates), f"{str(rec.get('first_seen', ''))[:10]} ({where})",
+                                      status, mail), start=1):
+                it = QtWidgets.QTableWidgetItem(str(text))
+                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(r, c, it)
+        self._loading = False
+        if self.pos:
+            self.table.selectRow(self.pos.index(keep_po) if keep_po in self.pos else 0)
+        self._show_mail()
+        n = sum(1 for p in self.pos if orders[p].get("status") == "approved")
+        self.btn_run.setText(f"▶  Run approved ({n}) + new orders")
+
+    def current_po(self) -> str:
+        r = self.table.currentRow()
+        return self.pos[r] if 0 <= r < len(self.pos) else ""
+
+    def _ticked(self, item) -> None:
+        if self._loading or item.column() != 0 or _backorders is None:
+            return
+        po = self.pos[item.row()]
+        _backorders.set_status(self.ws, po, "approved" if item.checkState() == Qt.Checked else "waiting")
+        self.reload(po)
+
+    def _show_mail(self) -> None:
+        po = self.current_po()
+        rec = self._orders().get(po)
+        for b in (self.btn_copy, self.btn_sent, self.btn_declined, self.btn_remove):
+            b.setEnabled(bool(rec))
+        if not rec:
+            self.mail.setPlainText("" if self.pos else "No orders are waiting on a back order.")
+            self.mail_hint.setText("")
+            self.checks.setText("")
+            return
+        _, csv_path = _review_po_files(self.pdf_dir, po)
+        po_lines = [{"item": ln["item"], "size": ln["size"].replace(" x ", "x")} for ln in
+                    _review_po_data(csv_path)["lines"]] if csv_path else None
+        self.mail_data = _backorders.email_text(rec, po_lines)
+        self.mail.setPlainText(self.mail_data["body"])
+        self.mail_hint.setText(f"Reply All on the customer's e-mail for PO {po}, paste this, and add your signature. "
+                               "The date is the one the shop showed when the order was skipped.")
+        self.checks.setText("\n".join("⚠  Check before sending: " + c for c in self.mail_data["checks"]))
+        self.btn_sent.setText("Mark as not sent" if rec.get("email_sent") else "Mark as sent")
+        self.btn_declined.setText("Back to waiting" if rec.get("status") == "declined" else "Customer declined")
+        self.btn_declined.setEnabled(rec.get("status") in ("waiting", "approved", "declined"))
+
+    def _copy(self) -> None:
+        if self.current_po():
+            QtWidgets.QApplication.clipboard().setText(self.mail.toPlainText())
+            self.btn_copy.setText("📋  Copied")
+            QtCore.QTimer.singleShot(1500, lambda: self.btn_copy.setText("📋  Copy e-mail"))
+
+    def _toggle_sent(self) -> None:
+        po = self.current_po()
+        rec = self._orders().get(po)
+        if rec:
+            _backorders.mark_email(self.ws, po, not rec.get("email_sent"))
+            self.reload(po)
+
+    def _toggle_declined(self) -> None:
+        po = self.current_po()
+        rec = self._orders().get(po)
+        if rec:
+            _backorders.set_status(self.ws, po, "waiting" if rec.get("status") == "declined" else "declined")
+            self.reload(po)
+
+    def _remove(self) -> None:
+        po = self.current_po()
+        if not po:
+            return
+        ans = QtWidgets.QMessageBox.question(self, "Remove from the list",
+                                             f"Remove PO {po} from the back-order list?\n\nOnly the list entry is "
+                                             "removed. No order is cancelled and no file is deleted.")
+        if ans == QtWidgets.QMessageBox.Yes:
+            _backorders.remove(self.ws, po)
+            self.reload()
+
+    def _run(self) -> None:
+        self.choice = "run"
+        self.accept()
+
 # --- Manage Profiles Dialog ---------------------------------------------------
 class ManageProfilesDialog(QtWidgets.QDialog):
     def __init__(self, profiles: dict, parent=None, on_generate_manifest=None):
@@ -2071,6 +2266,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Back Orders
         self.btn_open_skipped = self._btn("⚠   Skipped Orders.xlsx",       "util")
+        self.btn_backorder_list = self._btn("📋  Back Orders + E-mails",     "step")
+        self.btn_backorder_list.setToolTip(
+            "Orders skipped for a back order: a ready-to-paste e-mail for each,\n"
+            "a tick for the ones the customer approved, and a button that runs\n"
+            "the approved ones together with the new orders.")
         self.btn_backorders   = self._btn("♻  Place as ordered",            "step")
         self.btn_backorders.setToolTip(
             "Place previously skipped (back-order) orders exactly as ordered, "
@@ -2212,6 +2412,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # ── Back Orders (collapsible) ───────────────────────────────────────
         sidebar_layout.addWidget(_collapsible("Back Orders", [
+            self.btn_backorder_list,
             self.btn_open_skipped,
             self.btn_backorders,
             self.btn_backorders_sooner,
@@ -2285,6 +2486,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Back Orders — two modes: place as-ordered vs. pick sooner restock date
         self.btn_open_skipped.clicked.connect(self.open_skipped_orders)
+        self.btn_backorder_list.clicked.connect(self.open_backorder_list)
         self.btn_backorders.clicked.connect(
             lambda _checked=False: self.run_backorders_then_pm()
         )
@@ -3257,6 +3459,22 @@ class MainWindow(QtWidgets.QMainWindow):
         # scripts may ignore an untagged Enter at a review prompt — that is what
         # a late "Verification Complete" click sends (see tsg_common.ask_review).
         env['TSG_APP_PROTOCOL'] = "2"
+
+        # The customer-approved back orders (Back Orders window).  The shop
+        # places these POs even with lines on back order, and Ariat's
+        # availability popup is accepted for them (still reviewed by a person);
+        # every other back order is skipped / held as before.
+        if _backorders is not None:
+            try:
+                ws = self.current_workspace()
+                approved = _backorders.approved_pos(ws)
+                allowed = _backorders.ariat_allow_pos(ws)
+                if approved:
+                    env['TSG_SHOP_BACKORDER_POS'] = ",".join(approved)
+                if allowed:
+                    env['TSG_ARIAT_ALLOW_BACKORDER'] = ",".join(allowed)
+            except Exception:
+                pass
 
         return env
 
@@ -4713,6 +4931,21 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.log(f"[ERROR] Failed writing PMNum.xlsx: {e}")
             return False
+
+    def open_backorder_list(self):
+        """The Back Orders window; 'Run approved + new orders' starts Run to PM."""
+        if _backorders is None:
+            self.log("[ERROR] tsg_backorders.py is missing from the app folder — click Update App.")
+            return
+        dlg = BackOrdersDialog(self.current_workspace(), self, pdf_dir=self.paths()["pdfs"])
+        dlg.exec()
+        if dlg.choice != "run":
+            return
+        approved = _backorders.approved_pos(self.current_workspace())
+        self.log("♻ Running the new orders together with the approved back orders: "
+                 + (", ".join(approved) if approved else "none are ticked as approved")
+                 + ". Any new back order is skipped and added to the Back Orders list.")
+        self.run_to_pm_manual()
 
     def run_to_pm_manual(self):
         if self._refuse_if_busy("Run to PM"):

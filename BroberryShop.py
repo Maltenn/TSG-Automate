@@ -32,6 +32,28 @@ try:
 except Exception:                   # noqa: BLE001 — tsg_common.py missing: run as before
     _tc = None
 
+# The stored back-order list (tsg_backorders.py), when it is there: a PO skipped
+# for a back order is written to it with what was short and the shop's date.
+try:
+    import tsg_backorders as _bo
+except Exception:                   # noqa: BLE001 — missing: skips are logged to the workbook only
+    _bo = None
+
+
+def backorder_lines_for_list(hard_blockers) -> list:
+    """The lines that stopped a PO, in the stored list's shape."""
+    kinds = {"size not found on page": "not_offered", "qty input disabled": "unavailable",
+             "sold out with no restock date (greyed price)": "no_date"}
+    out = []
+    for b in hard_blockers or []:
+        why = str(b.get("why") or "")
+        kind = kinds.get(why, "backorder" if "back order" in (why + " " + str(b.get("reason") or "")).lower()
+                         else "unavailable")
+        size = f"{b.get('waist')}x{b.get('inseam')}" if b.get("inseam") is not None else str(b.get("waist", ""))
+        out.append({"item": b.get("sku", ""), "size": size, "qty": b.get("qty", ""),
+                    "restock": b.get("restock", "") if kind == "backorder" else "", "kind": kind})
+    return out
+
 # ─── STATE ABBREVIATION → DROPDOWN VISIBLE NAME ───────────────────────────────
 # Used to select the correct state in the shipping-state <select>.
 STATE_ABBR_TO_NAME = {
@@ -1460,7 +1482,12 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
         except ValueError:
             inseam = None
         qty = int(tds[7].find_element(By.CSS_SELECTOR, "input[type='number']").get_attribute("value"))
-        backorders.append({"tr": tr, "sku": sku, "waist": waist, "inseam": inseam, "qty": qty})
+        try:
+            restock = _bo.restock_from_row_text(tr.text) if _bo else ""
+        except Exception:
+            restock = ""
+        backorders.append({"tr": tr, "sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
+                           "restock": restock})
 
     hard_blockers = []
     approved_bo = backorder_approved(po_number)
@@ -1486,11 +1513,12 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
             else:
                 if alt_row: remove_summary_row(driver, alt_row)
                 hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
-                                      "reason": "both CH/DK backorder",
+                                      "reason": "both CH/DK backorder", "restock": bo.get("restock", ""),
                                       "why": f"on back order, and so is the substitute {alt}"})
         else:
             hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
-                                  "reason": "060BR backorder", "why": "on back order"})
+                                  "reason": "060BR backorder", "why": "on back order",
+                                  "restock": bo.get("restock", "")})
 
     for rec in still_unresolved:
         if rec["sku"] in PAIRABLE:
@@ -1511,6 +1539,13 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
             f"x{b['qty']}: {plain.get(b.get('why', ''), b.get('why') or b['reason'])}"
             for b in hard_blockers)
         log_skipped_order(po_number, f"Order skipped (back order or unavailable size) — {detail}")
+        if _bo is not None and not DRY_RUN:
+            try:
+                if _bo.record_skip(WORKSPACE_DIR, po_number, backorder_lines_for_list(hard_blockers), "shop"):
+                    print(f"[BACK_ORDER_LIST] PO {po_number} is on the back-order list (Back Orders in the app: "
+                          "the e-mail for the customer, and where to mark it approved).")
+            except Exception as e:
+                print(f"⚠️  PO {po_number} could not be added to the back-order list: {e}")
         clear_cart(driver)
         print(f"⛔ Order {po_number} skipped — back order could not be resolved.")
         return "skipped"
@@ -1709,6 +1744,11 @@ def main():
                 status, num, detail = "failed", "", _short(e)
                 print(f"✖ PO {po}: {detail}")
             outcomes.append((po, status, num, detail))
+            if _bo is not None and not DRY_RUN and status in ("placed", "already_placed"):
+                try:
+                    _bo.mark_placed(WORKSPACE_DIR, po, "shop", num)     # only a PO approved on the list changes
+                except Exception:
+                    pass
             # 'held' keeps the earlier entry: it is the reason for the hold.
             if not DRY_RUN and status != "held":
                 save_result(po, status, num, detail)
