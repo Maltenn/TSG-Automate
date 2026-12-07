@@ -1,246 +1,200 @@
-import os
-import re
-import sys
-import time
-import datetime
-import pandas as pd
+"""Fetch Wrangler Order IDs for the orders in Processed_orders.xlsx.
 
+PMtoWRG captures the Order ID at placement.  This script is the safety net: it
+looks up, in Wrangler's Order History, the Wrangler orders that were SENT but
+have no confirmed ID yet — including orders the placement run left as NEEDS
+CHECK (submitted, but no receipt seen).  Finding the PO in Order History is the
+proof that settles those; it is recorded in the placement ledger as well as
+column M.
+
+    python GetOrderId.py          only orders a placement run sent (no login when there are none)
+    python GetOrderId.py --all    also orders the record knows nothing about (placed by hand)
+
+Exit code 0 = every order that was looked up now has an ID; 3 = some are still missing.
+"""
+import datetime
+import os
+import sys
+
+import pandas as pd
 from openpyxl import load_workbook
 
 import tsg_runlog
+import tsg_common as tc
 
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import NoSuchElementException
+tc.setup_console()
 
-# ─── CONFIG ────────────────────────────────────────────────────────────────────
-SCRIPT_DIR        = os.path.dirname(os.path.abspath(__file__))
-EXCEL_PATH        = os.path.join(SCRIPT_DIR, 'Processed_orders.xlsx')
+# Login (bot check included) and the Order History lookup live in PMtoWRG so
+# there is exactly one implementation of each.
+import PMtoWRG as W  # noqa: E402
 
-LOGIN_URL            = "https://wranglerb2b.com/login.php/client/NQ=="
-ORDER_HISTORY_URL    = "https://wranglerb2b.com/tp_order_history.php/ecat_view"
-# Credentials come from the tsg_automate_app profile (env vars).  NEVER put a
-# real value here: this repo is PUBLIC and anything committed stays in history.
-
-EMAIL     = os.getenv("WRANGLER_EMAIL") or os.getenv("WRG_EMAIL") or ""
-PASSWORD  = os.getenv("WRANGLER_PASSWORD") or os.getenv("WRG_PASSWORD") or ""
+WORKSPACE_DIR = tc.workspace_dir(__file__)
+EXCEL_PATH = os.path.join(WORKSPACE_DIR, 'Processed_orders.xlsx')
 
 
-def require_credentials():
-    """Fail with an actionable message instead of driving a login form blank.
-
-    Credentials are deliberately NOT stored in this file: the repo this script
-    ships from is public, and anything committed to it stays in git history.
-    They come from the tsg_automate_app profile, which injects them as env vars.
-    """
-    if EMAIL and PASSWORD:
+def write_ids_to_excel(found: dict) -> None:
+    """found: {pandas row index: order id}.  Targeted openpyxl writes so the
+    rest of the workbook (values, fonts, date formatting) is left untouched.
+    APPENDS, never overwrites: on split orders (Propper / Wrangler in one row)
+    column M may already hold the other vendor's ID."""
+    if not found:
         return
-    raise SystemExit(
-        "[ACTION REQUIRED] No Wrangler credentials available.\n"
-        "  Open the TSG Automate app, select your profile, fill in the\n"
-        "  Wrangler email + password fields, and launch this script from the app.\n"
-        "  (Equivalently, set WRANGLER_EMAIL / WRANGLER_PASSWORD in the environment.)"
-    )
-# ────────────────────────────────────────────────────────────────────────────────
+    wb = load_workbook(EXCEL_PATH)
+    ws = wb.active
+    headers = [c.value for c in ws[1]]
+    oid_col = headers.index("Order ID") + 1 if "Order ID" in headers else 13
+    for idx, oid in found.items():
+        cell = ws.cell(row=idx + 2, column=oid_col)      # +2: header row + 1-based
+        existing = str(cell.value).strip() if cell.value is not None else ""
+        if oid in existing.replace(",", " ").split():
+            continue
+        cell.value = f"{existing} {oid}".strip()
+    tsg_runlog.save_workbook(wb, EXCEL_PATH)        # whole file or nothing — never half a workbook
+    print(f"[OK] Saved {len(found)} Order ID(s) to {EXCEL_PATH}")
 
-def login(driver):
-    """Log into Wrangler B2B with CAPTCHA pause."""
-    require_credentials()
-    driver.get(LOGIN_URL)
-    wait = WebDriverWait(driver, 20)
 
-    # Fill credentials
-    email_el = wait.until(EC.visibility_of_element_located((By.ID, "login_email")))
-    email_el.clear()
-    email_el.send_keys(EMAIL)
-
-    pwd_el = driver.find_element(By.ID, "login_password")
-    pwd_el.clear()
-    pwd_el.send_keys(PASSWORD)
-
-    # Pause for manual CAPTCHA completion before submitting
-    print("\n[ACTION REQUIRED]", flush=True)
-    print("Please complete any login verification in the browser window now.", flush=True)
-    print("Examples: CAPTCHA checkbox, 'I'm not a robot', or any pre-login security step.", flush=True)
-    print("When you're done, click 'Verification Complete ✅' button in the app...", flush=True)
-    sys.stdout.flush()
-    
-    # Wait for Enter from app (sent when user clicks "Verification Complete")
-    sys.stdin.readline()
-
-    # Submit login after user confirms
-    driver.find_element(By.CSS_SELECTOR, "button[type='submit']").click()
-
-    # Wait for successful login
-    wait.until(EC.presence_of_element_located((By.ID, "p7SOPt_2")))
-
-def find_order_id_for_po(driver, po):
-    """
-    On the ORDER_HISTORY_URL page, tries in turn to:
-      1) scroll down
-      2) refresh
-      3) click "Next" page
-    Returns the Order ID string or None.
-    """
-    attempts = 0
-    while attempts < 4:
-        try:
-            xpath_li = (
-                f"//li[contains(@class,'TD-row') "
-                f" and .//span[em[text()='PO#:'] and contains(., '{po}')]]"
-            )
-            block = driver.find_element(By.XPATH, xpath_li)
-            sid = block.find_element(By.XPATH, ".//span[em[text()='Order ID:']]").text
-            return sid.replace("Order ID:", "").strip()
-        except NoSuchElementException:
-            if attempts == 0:
-                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                time.sleep(2)
-            elif attempts == 1:
-                driver.refresh()
-                time.sleep(2)
-            elif attempts == 2:
-                try:
-                    nxt = driver.find_element(By.ID, "next-link")
-                    nxt.click()
-                    time.sleep(2)
-                except NoSuchElementException:
-                    break
-        attempts += 1
-    return None
-
-def main():
+def main() -> int:
     print("")
-    print("="*60)
+    print("=" * 60)
     print("*** GET ORDER IDs FROM WRANGLER B2B ***")
-    print("="*60)
+    print("=" * 60)
     print(f"Script started at: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Excel file: {EXCEL_PATH}")
-    print("="*60)
+    print("=" * 60)
     print("")
-    
-    # Load the Excel FIRST so we can skip the Wrangler login entirely when
-    # this batch contains no Wrangler orders (e.g. Ariat/Propper-only runs).
+
+    if not os.path.isfile(EXCEL_PATH):
+        return tc.fatal("wrangler", f"Processed_orders.xlsx not found at {EXCEL_PATH}")
+    # Load the Excel FIRST so the Wrangler login is skipped entirely when there
+    # is nothing to look up (e.g. Ariat/Propper-only batches).
     print("[INFO] Loading Excel file...")
     df = pd.read_excel(EXCEL_PATH, engine="openpyxl", dtype=str)
     col_g = df.columns[6]   # PO column
     col_k = df.columns[10]  # Vendor column
 
-    wrangler_rows = []
-    already_captured = 0
-    for idx, po in enumerate(df[col_g]):
-        if not po or pd.isna(po):
+    # Default: look up only orders a placement run actually SENT (submitted,
+    # no ID or no confirmation yet).  An order that was never sent cannot be
+    # in Order History, and looking for it cost a Wrangler login — human check
+    # included — after every test run or stopped Wrangler step.
+    # --all also looks for orders the record knows nothing about (e.g. placed
+    # by hand on the site); the app's own "Get Order IDs" button uses it.
+    look_for_unsent = "--all" in sys.argv[1:]
+    todo = []
+    already = 0
+    never_sent = []
+    for idx, po in df[col_g].items():
+        if not isinstance(po, str) or not po.strip():
             continue
-        vendor_cell = str(df.at[idx, col_k]) if not pd.isna(df.at[idx, col_k]) else ""
-        if "wrangler" in vendor_cell.lower():
-            # PMtoWRG now captures the Order ID at placement time and records
-            # it in the placement ledger — only look up the ones it missed.
-            prior = tsg_runlog.already_placed(SCRIPT_DIR, po, "wrangler")
-            if prior and prior.get("order_id"):
-                print(f"[{idx+1}/{len(df)}] Skipping PO {po} — Order ID {prior['order_id']} "
-                      "was already captured at placement.")
-                already_captured += 1
-                continue
-            wrangler_rows.append((idx, po))
-        else:
-            print(f"[{idx+1}/{len(df)}] Skipping PO {po} — vendor '{vendor_cell}' does not include Wrangler")
+        vendor_cell = df.at[idx, col_k]
+        if not isinstance(vendor_cell, str) or "wrangler" not in vendor_cell.lower():
+            continue
+        prior = tsg_runlog.already_placed(WORKSPACE_DIR, po, "wrangler")
+        if tsg_runlog.is_confirmed(prior) and prior.get("order_id"):
+            already += 1
+            continue
+        state = tsg_runlog.entry_status(prior)
+        if not state and not look_for_unsent:
+            never_sent.append(po.strip())
+            continue
+        todo.append((idx, po.strip(), state))
 
-    if not wrangler_rows:
+    if never_sent:
+        print(f"[INFO] {len(never_sent)} Wrangler order(s) have not been sent to Wrangler yet — "
+              "nothing to look up for them: " + ", ".join(never_sent[:12])
+              + (" …" if len(never_sent) > 12 else ""))
+    if not todo:
         print("")
-        if already_captured:
-            print(f"[INFO] All {already_captured} Wrangler Order ID(s) were already captured at "
-                  "placement by PMtoWRG — nothing to fetch.")
-        else:
+        if already:
+            print(f"[INFO] All {already} Wrangler Order ID(s) placed so far were captured at placement — nothing to fetch.")
+        elif not never_sent:
             print("[INFO] No Wrangler orders found in Processed_orders.xlsx (column K).")
         print("[INFO] Skipping Wrangler login entirely (no browser needed).")
-        return
+        return tc.EXIT_OK
 
-    driver = webdriver.Chrome()
+    print(f"[INFO] {len(todo)} Wrangler order(s) need an Order ID ({already} already captured).")
+    if not tc.acquire_run_lock("wrangler", WORKSPACE_DIR):
+        return tc.fatal("wrangler", "a Wrangler ordering run is working in this folder right now — "
+                                    "run Get Order IDs when it has finished")
     try:
-        print("[INFO] Logging in to Wrangler B2B...")
-        login(driver)
-        print("[OK] Login successful!")
-        print("")
+        W.require_credentials()
+    except SystemExit as e:
+        print(str(e))
+        return tc.EXIT_FATAL
+    tc.set_blocker_check(W.handle_bot_check)
 
-        # Go to order history once
-        print("[INFO] Navigating to Order History...")
-        driver.get(ORDER_HISTORY_URL)
-        WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "li.TD-row"))
-        )
-        print("[OK] Order History page loaded")
-        print("")
+    found, missing = {}, []
+    session = tc.Session("wrangler", W.login_then_park, mode=W.WRG_BROWSER_MODE, start_hidden=False)
+    try:
+        try:
+            print("[INFO] Logging in to Wrangler B2B...")
+            session.start()
+            print("[OK] Login successful!")
+        except Exception as e:
+            print(f"[ERROR] Wrangler login failed: {tc.short_err(e)}")
+            return tc.EXIT_FATAL
 
-        print("="*60)
-        print(f"[INFO] Fetching Order IDs for {len(wrangler_rows)} Wrangler orders")
-        print("="*60)
-        print("")
-
-        # Loop through the Wrangler POs
-        success_count = 0
-        fail_count = 0
-        found = {}   # df row index -> order id
-
-        for idx, po in wrangler_rows:
-            print(f"[{idx+1}/{len(df)}] Looking up Order ID for PO: {po}")
-            oid = find_order_id_for_po(driver, po)
-
+        for n, (idx, po, state) in enumerate(todo, 1):
+            if W.site_refused():
+                # Wrangler's site turned the connection away (a VPN): the reason
+                # was printed once; nothing else is asked of the site.
+                missing.append((po, state))
+                continue
+            print(f"[{n}/{len(todo)}] Looking up Order ID for PO: {po}")
+            try:
+                if not session.alive():
+                    session.restart("the browser window is gone")
+                oid = W.lookup_order_id_in_history(session.driver, po)
+            except Exception as e:
+                print(f"[WARN] Lookup failed for PO {po}: {tc.short_err(e)}")
+                oid = None
             if oid:
                 found[idx] = oid
-                success_count += 1
-                print(f"[OK] PO {po} → Order ID: {oid}")
+                tsg_runlog.record_placed(WORKSPACE_DIR, po, "wrangler", oid)
+                extra = " (settles the earlier unconfirmed submit)" if state in (
+                    tsg_runlog.STATUS_UNCONFIRMED, tsg_runlog.STATUS_SUBMITTING) else ""
+                print(f"[OK] PO {po} -> Order ID: {oid}{extra}")
+            elif oid is None:
+                # Not the same as "not there": the list itself could not be read.
+                missing.append((po, state))
+                print(f"[WARNING] Order History could not be read for PO {po} — try again later.")
             else:
-                fail_count += 1
-                print(f"[WARNING] Order ID not found for PO {po}")
-            print("")
-
-        # Save results with targeted openpyxl writes so the rest of the
-        # workbook (values, fonts, date formatting) is left untouched.
-        print("="*60)
-        print("[INFO] Saving results to Excel...")
-        wb = load_workbook(EXCEL_PATH)
-        ws = wb.active
-        headers = [c.value for c in ws[1]]
-        if "Order ID" in headers:
-            oid_col = headers.index("Order ID") + 1
-        else:
-            oid_col = 13  # column M ("Order Number in vendor system")
-        for idx, oid in found.items():
-            cell = ws.cell(row=idx + 2, column=oid_col)  # +2: header row + 1-based
-            existing = str(cell.value).strip() if cell.value is not None else ""
-            # APPEND, never overwrite: on split orders (Propper / Wrangler in
-            # one row) column M may already hold the other vendor's ID.
-            if oid in existing.split():
-                continue
-            cell.value = f"{existing} {oid}".strip()
-        wb.save(EXCEL_PATH)
-        print(f"[OK] Saved updated Order IDs to {EXCEL_PATH}")
-        print("="*60)
-        print("")
-        
-        # Final summary
-        print("="*60)
-        print("*** ORDER ID FETCH COMPLETE ***")
-        print("="*60)
-        print(f"Successfully found: {success_count} Order IDs")
-        if fail_count > 0:
-            print(f"Failed to find: {fail_count} Order IDs")
-        print(f"Excel File Updated: {EXCEL_PATH}")
-        print("="*60)
-    
-    except Exception as e:
-        print("")
-        print("="*60)
-        print("[ERROR] Script encountered an error!")
-        print(f"[ERROR] {str(e)}")
-        print("="*60)
-        raise
+                missing.append((po, state))
+                print(f"[WARNING] PO {po} is not in Wrangler's Order History (first pages).")
     finally:
         print("[INFO] Closing browser...")
-        driver.quit()
+        session.quit()
         print("[INFO] Browser closed.")
 
+    try:
+        write_ids_to_excel(found)
+    except Exception as e:
+        print(f"[ERROR] Could not write the Order IDs to Excel ({tc.short_err(e)}). "
+              "They are recorded in placed_orders.json; close the workbook and run this again.")
+
+    print("")
+    print("=" * 60)
+    print("*** ORDER ID FETCH COMPLETE ***")
+    print(f"Found: {len(found)}    Still missing: {len(missing)}")
+    if W.site_refused():
+        # Nothing below was looked up to the end — "missing" here says nothing
+        # about whether Wrangler has the order.
+        print(f"  {W.site_refused()}")
+        for po, state in missing:
+            print(f"  - PO {po}: not looked up")
+    else:
+        for po, state in missing:
+            why = ("a submit was sent but Wrangler does not list it — check the site before re-placing"
+                   if state in (tsg_runlog.STATUS_UNCONFIRMED, tsg_runlog.STATUS_SUBMITTING)
+                   else "not placed with Wrangler yet" if not state else "placed, ID not listed yet")
+            print(f"  - PO {po}: {why}")
+    print("=" * 60)
+    return tc.EXIT_OK if not missing else tc.EXIT_INCOMPLETE
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except tsg_runlog.LedgerError as e:     # unreadable placed-orders record
+        print("")
+        print(f"[FATAL] {e}")
+        sys.exit(1)

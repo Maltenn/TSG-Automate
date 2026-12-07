@@ -1,4 +1,4 @@
-"""
+r"""
 generate_manifest.py  –  TSG Automate manifest builder
 =======================================================
 Run this script from your SOURCE folder (the one you edit and maintain)
@@ -56,6 +56,16 @@ FILE_NAMES = [
     # `import tsg_runlog` (the placement-ledger checkpoint module).  Without
     # this file an update would break every machine with an ImportError.
     "tsg_runlog.py",
+    # REQUIRED since 2026-12-01: shared runtime for the vendor scripts (browser
+    # modes, verified steps, the stdin gate).  PMtoWRG/PMtoARIAT/PMtoPropper/
+    # GetOrderId all `import tsg_common`; an update without it breaks them.
+    "tsg_common.py",
+    # Added 2026-12-02: confirms placed orders against the vendors' own
+    # acknowledgment e-mails (read-only Outlook; never touches a vendor site).
+    "VerifyOrders.py",
+    # Added 2026-12-02: compares column G's PM numbers with the Broberry
+    # admin's "BROBERRY PO" before anything goes to a vendor (read-only).
+    "CheckPMNumbers.py",
     # Optional live-debugging helper (nothing imports it; used manually with
     # TSG_DEBUG=1 runs).  Needs `requests` + `websocket-client` if actually run.
     "debug_inspect.py",
@@ -111,6 +121,12 @@ def main():
     print(f"\n✅ Wrote {out_path}")
     print(f"   Version : {APP_VERSION}")
     print(f"   Files   : {len(entries)} hashed  |  {len(missing)} missing")
+
+    marker = os.path.join(src_dir, "UNPUBLISHED_CHANGES.txt")
+    if os.path.isfile(marker):
+        print("\n⚠  UNPUBLISHED_CHANGES.txt is present in this folder.")
+        print("   The app uses it to stop 'Update App' from replacing newer local scripts.")
+        print("   Delete it AFTER these files and update_manifest.json have been pushed.")
 
     if missing:
         print(f"\n⚠  The following files were not found and were skipped:")

@@ -1,8 +1,10 @@
 import os
 import re
+import sys
 import glob
 import csv
 import datetime
+import traceback
 import pandas as pd
 import time
 import math
@@ -10,6 +12,9 @@ import math
 from openpyxl import load_workbook
 
 import tsg_runlog
+import tsg_common as tc
+
+tc.setup_console()
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -22,7 +27,10 @@ from selenium.webdriver.support.ui import Select
 
 # ─── CONFIG ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR           = os.path.dirname(os.path.abspath(__file__))
-EXCEL_PATH           = os.path.join(SCRIPT_DIR, 'Processed_orders.xlsx')
+# Workbook, pdfs/, the placement ledger and debug dumps all live in the
+# workspace (TSG_WORKSPACE_DIR from the app; the script folder standalone).
+WORKSPACE_DIR        = tc.workspace_dir(__file__)
+EXCEL_PATH           = os.path.join(WORKSPACE_DIR, 'Processed_orders.xlsx')
 DOWNLOAD_FOLDER      = os.getenv("TSG_DOWNLOAD_DIR", os.path.join(os.path.expanduser("~"), "Downloads"))
 LOGIN_URL            = "https://wranglerb2b.com/login.php/client/NQ=="
 BATCH_ORDER_URL      = "https://wranglerb2b.com/batch_order.php/ecat_view"
@@ -31,7 +39,7 @@ ORDER_HISTORY_URL    = "https://wranglerb2b.com/tp_order_history.php/ecat_view"
 
 # Folder that contains per-PO CSVs produced by your PDF extraction pipeline.
 # Example: C:\TSG_Automate\pdfs\297361.csv
-PDFS_DIR             = os.path.join(SCRIPT_DIR, "pdfs")
+PDFS_DIR             = os.path.join(WORKSPACE_DIR, "pdfs")
 
 # If the extracted ship-to value matches this (after normalization), we proceed
 # with the normal checkout flow (select radio and done).
@@ -67,8 +75,13 @@ WAIT_XLONG = 60
 # external tool can attach and inspect the live page, (b) HOLD the browser open
 # on errors instead of crashing out.  Failure screenshots/HTML are always saved
 # (see debug_dump below).
-TSG_DEBUG = os.getenv("TSG_DEBUG", "").strip().lower() not in ("", "0", "false", "no")
+TSG_DEBUG = tc.DEBUG
 DEBUG_PORT = 9224
+
+# Wrangler's login needs a person (bot check), so there is no true headless
+# mode here: 'headless' is treated as 'background' — a real window that is
+# parked off-screen once signed in and brought back if the site needs you.
+WRG_BROWSER_MODE = "background" if tc.BROWSER_MODE in ("background", "headless") else "visible"
 
 # State abbreviation to full name mapping
 STATE_ABBREV_MAP = {
@@ -94,20 +107,10 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 def debug_dump(driver, error_name="error"):
-    """Save screenshot and HTML for debugging."""
-    try:
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        screenshot_path = os.path.join(SCRIPT_DIR, f"debug_{error_name}_{timestamp}.png")
-        html_path = os.path.join(SCRIPT_DIR, f"debug_{error_name}_{timestamp}.html")
-        
-        driver.save_screenshot(screenshot_path)
-        log(f"[DEBUG] Screenshot saved: {screenshot_path}")
-        
-        with open(html_path, 'w', encoding='utf-8') as f:
-            f.write(driver.page_source)
-        log(f"[DEBUG] HTML saved: {html_path}")
-    except Exception as e:
-        log(f"[DEBUG] Failed to save debug info: {e}")
+    """Save screenshot and HTML for debugging — into <workspace>/debug/, pruned
+    by age.  (This script used to wipe EVERY debug_* file in the folder each
+    time it started, including the other vendors' evidence.)"""
+    return tc.debug_dump(driver, WORKSPACE_DIR, "wrangler", error_name)
 
 # ─── CART (ORDER PAD) VERIFICATION & SELF-HEALING (added 2026-08-31) ──────────
 # Reproduced live: Wrangler's order pad is PER-DRAFT, but create_new_draft()
@@ -124,10 +127,61 @@ def wrangler_pad_units(driver) -> int:
     try:
         txt = driver.execute_script(
             "var b=document.querySelector('.nav-rSideInfo'); return b ? b.textContent : ''") or ""
-    except Exception:
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
         return -1
     m = re.search(r"(\d+)\s*Units", txt.replace("\n", " "))
     return int(m.group(1)) if m else -1
+
+
+def wrangler_active_draft(driver) -> dict:
+    """The draft the ACCOUNT's order pad points at: {'order_name', 'draft_id',
+    'known'}.  cart.js fills window.fs_cart_data from the server's per-account
+    cart record on every page load, so this is only fresh on a freshly loaded
+    page.  (The header label is just a localStorage echo — the daily stock
+    tool learned that the hard way.)  known=False: the page does not expose it."""
+    try:
+        d = driver.execute_script(
+            "try { var c = window.fs_cart_data, e = (c || {}).ecatalogs || {};"
+            "  return {order_name: String(e.order_name || ''), draft_id: String(e.draft_id || ''),"
+            "          known: !!(c && c.ecatalogs)}; } catch (err) { return null; }")
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        d = None
+    return d or {"order_name": "", "draft_id": "", "known": False}
+
+
+def require_active_draft(driver, draft_name: str, context: str) -> None:
+    """Stop when the order pad belongs to a DIFFERENT draft.
+
+    Every later gate only compares unit totals, and the steps before this one
+    'continue as a last resort' when saving the draft fails — so without this
+    check the script could clear and fill whatever draft happens to be active
+    on the account (the stock tool's, one built by hand, another order's) and
+    submit it.  A name that cannot be read is logged, not treated as a match
+    or a mismatch: the unit-count gates still apply."""
+    want = " ".join(str(draft_name).split()).lower()
+    cur = {}
+    end = time.time() + 10
+    while time.time() < end:
+        cur = wrangler_active_draft(driver)
+        have = " ".join(cur.get("order_name", "").split()).lower()
+        if have == want:
+            log(f"[DRAFT] OK ({context}): the active order pad is '{cur['order_name']}'.")
+            return
+        if cur.get("known") and have:
+            break                       # a different draft, for certain
+        time.sleep(0.5)
+    if not cur.get("known") or not cur.get("order_name"):
+        log(f"[WARN] ({context}) this page does not say which draft is active — "
+            "relying on the unit-count checks alone.")
+        return
+    debug_dump(driver, "wrong_active_draft")
+    raise RuntimeError(
+        f"WRONG DRAFT ({context}): the active order pad is '{cur['order_name']}', not '{draft_name}'. "
+        "Nothing was cleared, uploaded or submitted.")
 
 
 def expected_units_from_upload_file(path: str) -> int:
@@ -225,53 +279,122 @@ def verify_wrangler_pad(driver, expected_units: int, context: str, settle_timeou
 
 
 def debug_hold(driver, context=""):
-    """In TSG_DEBUG mode, keep the browser open and wait for instructions on stdin.
-
-    Returns 'continue' (move on to the next order) or 'abort' (end the run).
-    In normal mode returns 'abort' immediately (fail-fast, as before) —
-    continuing past a half-finished order risks putting the next order's items
-    into a stale draft, so that decision is only offered to a human in debug mode.
-    """
-    if not TSG_DEBUG:
-        return "abort"
-    log("")
-    log(f"[DEBUG_HOLD] {context}")
-    log(f"[DEBUG_HOLD] Browser held open (DevTools on 127.0.0.1:{DEBUG_PORT}).")
-    log("[DEBUG_HOLD] Type 'continue' to move to the next order, or 'abort' to end the run.")
-    while True:
-        try:
-            resp = input().strip().lower()
-        except EOFError:
-            return "abort"
-        if resp == "continue":
-            log("[DEBUG_HOLD] Continuing with the next order.")
-            return "continue"
-        if resp == "abort":
-            log("[DEBUG_HOLD] Aborting the run.")
-            return "abort"
-        if resp:
-            log(f"[DEBUG_HOLD] Unrecognized input '{resp}' — type 'continue' or 'abort'.")
+    """TSG_DEBUG only: hold the browser open for inspection ('continue'/'abort').
+    Outside debug mode this returns 'continue' — one failed order no longer
+    ends the run; every order gets its own draft and a verified-empty pad."""
+    return tc.debug_hold(driver, DEBUG_PORT, context)
 
 
-def cleanup_old_debug_files():
-    """Remove old debug screenshots and HTML files from script directory."""
+# ─── BOT CHECK ("Let's confirm you are human") ────────────────────────────────
+# wranglerb2b.com sits behind an AWS WAF challenge.  It can appear instead of
+# the login page AND in the middle of a run (the token it grants expires).
+# When it did, every selector on the page vanished and the run died on
+# whatever step happened to be next.  It needs a person, so the script now
+# recognises the page wherever it turns up, brings the window forward, waits
+# for it to clear, and carries on with the step it was doing.
+
+HUMAN_TIMEOUT = 45 * 60     # how long to wait for the person at a human check / login
+
+
+# ─── THE SITE TURNS THIS CONNECTION AWAY ("403 … Request blocked") ────────────
+# With a VPN on, Wrangler's front door answers every request with a bare
+# "403 ERROR — The request could not be satisfied. Request blocked." page.
+# Nothing on that page can be clicked and waiting does not help; turning the
+# VPN off does.  The script used to wait a minute for a login form that could
+# not come ("the login form never appeared") or — in the middle of a run —
+# fail whatever step came next and then try every remaining order against the
+# same wall.  Now the page is recognised wherever it turns up and the run
+# stops there, saying why.  Nothing is retried: knocking again is exactly what
+# a site's protection reacts to.
+
+REFUSED_TEXT = ("Wrangler's site is refusing this connection (it answers '403 - request blocked'). "
+                "That is what it does when a VPN is on: turn the VPN off, then start Wrangler again. "
+                "If no VPN is on, wait a while before trying again.")
+_REFUSED = ""       # set once the site has turned this run away
+
+
+def site_refused() -> str:
+    """The reason, once Wrangler's site has turned this run away; '' otherwise."""
+    return _REFUSED
+
+
+def _refusal_showing(driver) -> bool:
+    """The front door's 'request blocked' page instead of a page of the site."""
     try:
-        import glob
-        debug_files = glob.glob(os.path.join(SCRIPT_DIR, "debug_*.png")) + \
-                     glob.glob(os.path.join(SCRIPT_DIR, "debug_*.html"))
-        
-        if debug_files:
-            log(f"[INFO] Cleaning up {len(debug_files)} old debug files...")
-            for file in debug_files:
-                try:
-                    os.remove(file)
-                except Exception as e:
-                    log(f"[WARN] Could not delete {file}: {e}")
-            log(f"[INFO] Debug file cleanup complete")
-        else:
-            log("[INFO] No old debug files to clean up")
+        return bool(driver.execute_script(r"""
+            if (!document.body || document.getElementById('login_email')) return false;
+            var t = (document.title || '') + ' ' + (document.body.innerText || '').slice(0, 600);
+            return /request could not be satisfied/i.test(t)
+                && /403 error|request blocked|generated by cloudfront/i.test(t);
+        """))
     except Exception as e:
-        log(f"[WARN] Error during debug file cleanup: {e}")
+        if tc.is_browser_dead(e):
+            raise
+        return False
+
+
+def stop_if_refused(driver) -> None:
+    """Raise tc.SiteBlocked when that page is showing — and remember it, so
+    that nothing else in this run goes to the site."""
+    global _REFUSED
+    if not _refusal_showing(driver):
+        return
+    if not _REFUSED:
+        _REFUSED = REFUSED_TEXT
+        log(f"[SITE_BLOCK] {REFUSED_TEXT}")
+        debug_dump(driver, "site_refused")
+    raise tc.SiteBlocked("forbidden", REFUSED_TEXT)
+
+
+def _bot_check_showing(driver) -> bool:
+    """The stand-alone 'confirm you are human' page — NOT the sign-in page.
+    The sign-in form carries its own verification widget; while that form is
+    on screen this must answer False, or the script would wait for the 'check'
+    to clear on a page where it never does."""
+    try:
+        return bool(driver.execute_script(r"""
+            var f = document.getElementById('login_email');
+            if (f && (f.offsetParent || f.getClientRects().length)) return false;
+            if (document.querySelector('.amzn-captcha-root, .amzn-captcha-verify-button, #captcha-container')) return true;
+            var t = (document.title || '') + ' ' + ((document.body && document.body.innerText) || '').slice(0, 400);
+            return /confirm you are human|security check before continuing/i.test(t);
+        """))
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return False
+
+
+def handle_bot_check(driver) -> bool:
+    """If the human check is showing, hand it to the operator and wait until it
+    has cleared.  Returns True if there was one.  Raises tc.SiteBlocked when
+    the site is turning the connection away instead (a VPN) — that is not a
+    check anybody can pass."""
+    stop_if_refused(driver)
+    if not _bot_check_showing(driver):
+        return False
+    log("[WARN] Wrangler is showing its 'confirm you are human' check.")
+    was_hidden = tc.window_is_hidden(driver)
+    if was_hidden:
+        tc.show_window(driver)
+    try:
+        res = tc.ask_human("wrangler", "captcha", [
+            "Wrangler is asking to confirm you are human.",
+            "Complete the check in the browser window — the run continues by itself once it clears",
+            "(or click 'Verification Complete' in the TSG app when you are done).",
+        ], condition=lambda: not _bot_check_showing(driver), timeout=HUMAN_TIMEOUT)
+        if res in ("eof", "timeout"):
+            raise RuntimeError("Wrangler's human check is showing and nobody completed it"
+                               + (" in time." if res == "timeout" else "."))
+        tc.wait_until(lambda: not _bot_check_showing(driver), timeout=180, poll=0.5,
+                      desc="Wrangler's human check to clear")
+        time.sleep(1.0)
+    finally:
+        if was_hidden:
+            tc.hide_window(driver)
+    stop_if_refused(driver)     # with a VPN on, passing the check ends on the 'request blocked' page
+    log("[INFO] Human check cleared — continuing.")
+    return True
 
 
 def coerce_str(val) -> str:
@@ -354,17 +477,19 @@ def find_po_csv_path(po_number: str) -> str:
     search for '*<po>*...*.csv' and chooses the most recently modified.
     Returns an empty string if nothing is found.
     """
-    exact = os.path.join(PDFS_DIR, f"{po_number}.csv")
+    po = str(po_number or "").strip()
+    if not po:
+        return ""                       # '*' + '' + '*.csv' would match every order's file
+    exact = os.path.join(PDFS_DIR, f"{po}.csv")
     if os.path.exists(exact):
         return exact
 
     try:
-        pattern = os.path.join(PDFS_DIR, f"*{po_number}*.csv")
-        candidates = glob.glob(pattern)
-        if not candidates:
-            # Sometimes extensions can be uppercase, depending on how it was saved
-            pattern2 = os.path.join(PDFS_DIR, f"*{po_number}*.CSV")
-            candidates = glob.glob(pattern2)
+        # Fallback: a file whose name contains the PO as a WHOLE number — PO
+        # 31654 must never pick up 316542.csv (another order's address).
+        whole = re.compile(r"(?<!\d)" + re.escape(po) + r"(?!\d)")
+        candidates = [fp for fp in glob.glob(os.path.join(PDFS_DIR, f"*{po}*.[cC][sS][vV]"))
+                      if whole.search(os.path.basename(fp))]
         if not candidates:
             return ""
         candidates.sort(key=lambda fp: os.path.getmtime(fp), reverse=True)
@@ -432,52 +557,44 @@ def load_shipto_data_from_csv(po_number: str) -> dict:
     return {}
 
 
+def zip5(raw) -> str:
+    """'275919260' / '27591-9260' -> '27591'.  (The old code cut the ZIP to its
+    first 7 characters to fit the form, turning a ZIP+4 into a wrong number.)"""
+    digits = re.sub(r"\D", "", coerce_str(raw))
+    if len(digits) in (3, 4):           # leading zero lost upstream (e.g. a CSV re-saved by Excel)
+        return digits.zfill(5)
+    if len(digits) == 8:                # same, on a ZIP+4
+        return digits.zfill(9)[:5]
+    return digits[:5] if len(digits) >= 5 else coerce_str(raw)
+
+
 def wait_for_shipto_data(client_po: str):
     """Return ship-to data for client_po, pausing when the address CSV is missing.
 
     If no CSV with a ship-to address is found, emit an '[ADDRESS_MISSING]'
     marker line (the TSG app watches for it and shows a Try Again / Skip
-    popup) and block on stdin for the user's decision:
-      - 'retry <po>' → look for the CSV again
-      - 'skip <po>'  → return None so the caller skips this order
-    Responses tagged with a different PO (stale popup answers) are ignored.
-    Never falls back to the default Sourcing Group address.
+    popup) and wait for the decision:
+      - 'retry <po>' -> look for the CSV again
+      - 'skip <po>'  -> return None so the caller skips this order
+    Replies tagged with a different PO are ignored, and so is anything typed
+    before the prompt appeared.  Never falls back to the default Sourcing
+    Group address.
     """
-    expected_po = str(client_po).strip().lower()
     while True:
         shipto_data = load_shipto_data_from_csv(client_po)
         if shipto_data and shipto_data.get('shipTo'):
             return shipto_data
-
-        log("")
-        log(f"[WARN] No address CSV found for Client PO {client_po} in {PDFS_DIR}")
-        log(f"[ADDRESS_MISSING] {client_po}")
-        log("[ACTION REQUIRED] Missing ship-to address — choose Try Again or Skip in the TSG app.")
-        log(f"(Running standalone? Type 'retry {client_po}' or 'skip {client_po}' and press Enter.)")
-
-        try:
-            resp = input().strip().lower()
-        except EOFError:
-            # No stdin attached — safest is to skip rather than silently
-            # shipping to the default Sourcing Group address.
-            log(f"[WARN] Input closed; skipping order for Client PO {client_po}.")
+        decision = tc.ask_address_decision(client_po, [
+            "",
+            f"[WARN] No address CSV found for Client PO {client_po} in {PDFS_DIR}",
+            f"[ADDRESS_MISSING] {client_po}",
+            "[ACTION REQUIRED] Missing ship-to address — choose Try Again or Skip in the TSG app.",
+            f"(Running standalone? Type 'retry {client_po}' or 'skip {client_po}' and press Enter.)",
+        ])
+        if decision == "skip":
+            log(f"[INFO] Skipping Client PO {client_po} — no ship-to address.")
             return None
-
-        parts = resp.split(None, 1)
-        action = parts[0] if parts else ""
-        resp_po = parts[1].strip() if len(parts) > 1 else ""
-
-        if resp_po and expected_po and resp_po != expected_po:
-            log(f"[INFO] Ignoring stale response for PO '{resp_po}' (waiting on {client_po}).")
-            continue
-        if action == 'skip':
-            log(f"[INFO] User chose to SKIP Client PO {client_po}.")
-            return None
-        if action == 'retry':
-            log(f"[INFO] Retrying address lookup for Client PO {client_po}...")
-            continue
-        # Anything else (e.g., a bare Enter from 'Verification Complete') → check again
-        log("[INFO] Unrecognized input; checking for the CSV again...")
+        log(f"[INFO] Checking again for the address CSV of Client PO {client_po}...")
 
 
 def coerce_date(val) -> str:
@@ -501,31 +618,173 @@ def get_next_business_day(from_date=None):
         d += one_day
     return d
 
+def _logged_in(driver) -> bool:
+    """The order menu (#p7SOPt_2) only exists once signed in."""
+    try:
+        return bool(driver.find_elements(By.ID, "p7SOPt_2"))
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return False
+
+
+def _login_form_showing(driver) -> bool:
+    try:
+        els = driver.find_elements(By.ID, "login_email")
+        return bool(els) and els[0].is_displayed()
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return False
+
+
+def _fill_login_form(driver) -> None:
+    email_el = driver.find_element(By.ID, "login_email")
+    if (email_el.get_attribute("value") or "").strip() != EMAIL:
+        email_el.clear()
+        email_el.send_keys(EMAIL)
+    pwd_el = driver.find_element(By.ID, "login_password")
+    if not (pwd_el.get_attribute("value") or ""):
+        pwd_el.clear()
+        pwd_el.send_keys(PASSWORD)
+
+
 def login(driver):
+    """Sign in to Wrangler B2B.  A person has to pass the site's verification;
+    everything around that is tolerant of how they do it:
+
+      * the 'confirm you are human' page may come first (or later) — handled;
+      * clicking 'Verification Complete' in the app makes the script press
+        Sign In; pressing Sign In yourself works just as well — the script
+        notices it is signed in and moves on instead of crashing looking for a
+        button that is gone;
+      * already signed in (re-login after a hiccup) is recognised and skipped.
+    """
     require_credentials()
     driver.get(LOGIN_URL)
-    wait = WebDriverWait(driver, 20)
 
-    # Fill credentials
-    email_el = wait.until(EC.visibility_of_element_located((By.ID, "login_email")))
-    email_el.clear()
-    email_el.send_keys(EMAIL)
+    def landed():
+        if _login_form_showing(driver):     # first: the form wins over everything else on the page
+            return "form"
+        if _refusal_showing(driver):        # 'request blocked' (a VPN): no form will ever come
+            return "refused"
+        if _bot_check_showing(driver):
+            return "bot"
+        if _logged_in(driver):
+            return "in"
+        return None
 
-    pwd_el = driver.find_element(By.ID, "login_password")
-    pwd_el.clear()
-    pwd_el.send_keys(PASSWORD)
+    where = None
+    for _ in range(5):
+        where = tc.wait_until(landed, timeout=60, poll=0.4, desc="the Wrangler login page")
+        if where == "refused":
+            stop_if_refused(driver)         # raises: the run ends here, with the reason
+            continue                        # (the page moved on by itself — look again)
+        if where != "bot":
+            break
+        handle_bot_check(driver)
+    if where == "in":
+        log("[INFO] Already signed in to Wrangler.")
+        return
+    if where != "form":
+        raise RuntimeError("The Wrangler login form never appeared.")
 
-    # Pause for manual verification before submitting
-    print("\n[ACTION REQUIRED]")
-    print("Please complete any login verification in the browser window now.")
-    print("Examples: CAPTCHA checkbox, 'I'm not a robot', or any pre-login security step.")
-    input("When you're done and ready for the script to click Sign In, press Enter here... ")
+    def _press_sign_in():
+        btns = [b for b in driver.find_elements(By.CSS_SELECTOR, "button[type='submit']")
+                if b.is_displayed()]
+        if btns:
+            safe_click(driver, btns[0])
 
-    # Submit login after user confirms
-    driver.find_element(By.CSS_SELECTOR, "button[type='submit']").click()
+    def _signed_in():
+        return _logged_in(driver) and not _login_form_showing(driver)
 
-    # Continue with your original post-login wait
-    wait.until(EC.presence_of_element_located((By.ID, "p7SOPt_2")))
+    clicked_at = time.time()
+
+    def outcome():
+        if _signed_in():
+            return "in"
+        if _refusal_showing(driver):
+            return "refused"
+        if _bot_check_showing(driver):
+            return "bot"
+        # A verification step can reload the page to a BLANK sign-in form.
+        # Only call it "back" once the page has had time to move on.
+        if _login_form_showing(driver) and time.time() - clicked_at > 12:
+            return "form"
+        return None
+
+    # A round = the person does the verification, then Sign In (theirs or
+    # ours).  If the form comes back blank the person is asked again — its
+    # verification has to be redone, which this script must never attempt.
+    for round_no in (1, 2, 3):
+        _fill_login_form(driver)
+        was_hidden = tc.window_is_hidden(driver)
+        if was_hidden:
+            tc.show_window(driver)
+        try:
+            lines = ([
+                "Please complete any login verification in the browser window now",
+                "(CAPTCHA checkbox, 'I'm not a robot', or any pre-login security step), then click",
+                "'Verification Complete' in the TSG app — or just click Sign In yourself; either works.",
+            ] if round_no == 1 else [
+                "The Wrangler sign-in page came back and needs its verification again.",
+                "Complete it in the browser window, then click 'Verification Complete' in the TSG app",
+                "— or click Sign In yourself.",
+            ])
+            # (the question also ends by itself when the site answers with its
+            #  'request blocked' page — nobody can do anything on that one)
+            res = tc.ask_human("wrangler", "login", lines,
+                               condition=lambda: _signed_in() or _refusal_showing(driver),
+                               timeout=HUMAN_TIMEOUT)
+        finally:
+            if was_hidden:
+                tc.hide_window(driver)
+        stop_if_refused(driver)
+        if _signed_in():
+            return
+        if res in ("eof", "timeout"):
+            raise RuntimeError("Wrangler's login needs a person for its verification step, and nobody "
+                               "completed it" + (" in time." if res == "timeout" else "."))
+
+        # The operator says the verification is done: press Sign In for them.
+        handle_bot_check(driver)
+        if _login_form_showing(driver):
+            _fill_login_form(driver)      # a refresh during verification can blank the form
+            _press_sign_in()
+        clicked_at = time.time()
+
+        result = None
+        for _ in range(4):
+            try:
+                result = tc.wait_until(outcome, timeout=60, poll=0.4, desc="Wrangler to finish signing in")
+            except TimeoutException:
+                result = None
+                break
+            if result == "refused":
+                stop_if_refused(driver)     # raises: the run ends here, with the reason
+                continue
+            if result != "bot":
+                break
+            handle_bot_check(driver)
+            clicked_at = time.time()
+        if result == "in":
+            return
+        if result == "form" and round_no < 3:
+            log("[WARN] The sign-in form is showing again — its verification has to be redone.")
+            continue
+        break
+
+    snippet = " ".join((driver.execute_script("return document.body.innerText") or "").split())[:240]
+    raise RuntimeError("Wrangler sign-in did not complete — check the Wrangler email/password in "
+                       "Manage Profiles and that the verification was passed. Page says: " + snippet)
+
+
+def login_then_park(driver):
+    """Session login hook: sign in, then (Background mode) park the window."""
+    login(driver)
+    if WRG_BROWSER_MODE == "background":
+        tc.hide_window(driver)
+        log("[INFO] Signed in — browser window parked off-screen. It comes back if Wrangler needs you.")
 
 
 def open_order_menu(driver):
@@ -856,41 +1115,64 @@ def create_new_draft(driver, draft_name, ship_date):
 
 
 
-def upload_batch_order(driver, order_no):
+def find_wrangler_upload_file(order_no: str) -> str:
+    """Newest Wrangler batch file for this order in the download folder.
+    Raises FileNotFoundError when there is none."""
+    # whole-number match only: order 2454 must not pick up order 24544's file
+    pattern1 = os.path.join(DOWNLOAD_FOLDER, f"*{order_no}*wrangler*.*")
+    candidates = [f for f in glob.glob(pattern1) if f.lower().endswith((".xml", ".xlsx"))
+                  and tc.names_number(f, order_no)]
+    if not candidates:
+        pattern2 = os.path.join(DOWNLOAD_FOLDER, f"*{order_no}*.*")
+        candidates = [f for f in glob.glob(pattern2) if f.lower().endswith((".xml", ".xlsx"))
+                      and "broberry_" not in os.path.basename(f).lower()
+                      and tc.names_number(f, order_no)]
+    if not candidates:
+        raise FileNotFoundError(f"No Wrangler upload file for order {order_no} in {DOWNLOAD_FOLDER}")
+    # Newest file first — an old export for a re-used order number must not win
+    candidates.sort(key=lambda fp: os.path.getmtime(fp), reverse=True)
+    return candidates[0]
+
+
+def _visible_site_messages(driver) -> str:
+    """Any alert/error text Wrangler is showing (used to explain a pad mismatch)."""
+    try:
+        found = driver.execute_script(r"""
+            return [...document.querySelectorAll(".alert, .error, .warning, [role='alert'], .errorMsg, .error-message")]
+                .filter(function(e){ return (e.offsetParent || e.getClientRects().length) && (e.innerText || '').trim(); })
+                .map(function(e){ return (e.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 160); })
+                .filter(function(t, i, a){ return a.indexOf(t) === i; }).slice(0, 3);
+        """) or []
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return ""
+    return " | ".join(found)
+
+
+def upload_batch_order(driver, upload_path: str):
+    """Batch Order page: load the file and add its items to the order pad.
+    The caller proves the result with verify_wrangler_pad()."""
     wait = WebDriverWait(driver, 60)
     driver.get(BATCH_ORDER_URL)
-    
+
     # Wait for page to load and any overlays to clear
     wait_ready(driver, timeout=25)
+    handle_bot_check(driver)
     wait_for_overlay_gone(driver, timeout=15)
 
     file_input = wait.until(EC.presence_of_element_located((By.ID, "load_items_file")))
     driver.execute_script("arguments[0].style.display = 'block';", file_input)
 
-    pattern1 = os.path.join(DOWNLOAD_FOLDER, f"*{order_no}*wrangler*.*")
-    candidates = [f for f in glob.glob(pattern1) if f.lower().endswith((".xml", ".xlsx"))]
-    if not candidates:
-        pattern2 = os.path.join(DOWNLOAD_FOLDER, f"*{order_no}*.*")
-        candidates = [f for f in glob.glob(pattern2) if f.lower().endswith((".xml", ".xlsx"))]
-    if not candidates:
-        available = os.listdir(DOWNLOAD_FOLDER)
-        raise FileNotFoundError(f"No file for order {order_no} in {DOWNLOAD_FOLDER}. Contains: {available}")
-
-    # Newest file first — an old export for a re-used order number must not win
-    candidates.sort(key=lambda fp: os.path.getmtime(fp), reverse=True)
-    xml_path = candidates[0]
-    print(f"[INFO] Uploading file: {xml_path}")
-    file_input.send_keys(xml_path)
-    # Shortened fixed waits (were 9s/16s): the Add button already has a
-    # clickable-wait, and verify_wrangler_pad() polls the badge for up to 30s
-    # after this returns, absorbing slow server-side adds.
-    time.sleep(3)
+    log(f"[INFO] Uploading file: {upload_path}")
+    file_input.send_keys(upload_path)
+    time.sleep(3)       # the site parses the file before the Add button is usable (the proven wait)
     add_btn = wait.until(EC.element_to_be_clickable((
         By.XPATH, "//button[contains(@onclick,'add_ecat_items_to_cart_alert')]"
     )))
-    add_btn.click()
-    time.sleep(6)
-    return xml_path
+    safe_click(driver, add_btn)
+    time.sleep(2)       # verify_wrangler_pad() polls the badge for the rest
+    return upload_path
 
 
 def wait_ready(driver, timeout=25):
@@ -918,282 +1200,12 @@ def safe_click(driver, el):
         log(f"[INFO] Regular click failed ({type(e).__name__}), using JavaScript click")
         driver.execute_script("arguments[0].click();", el)
 
-def wait_modal_open(driver, timeout=10):
-    """
-    Fancybox usually injects .fancybox-overlay + .fancybox-wrap/.fancybox-inner.
-    Wait until the radio list is present, VISIBLE, and clickable.
-    """
-    wait = WebDriverWait(driver, timeout)
-    
-    log("[DEBUG] Waiting for modal to open...")
-    
-    # Check if fancybox overlay appeared
-    try:
-        overlay = wait.until(EC.presence_of_element_located(
-            (By.CSS_SELECTOR, ".fancybox-overlay, .fancybox-wrap")
-        ))
-        log("[DEBUG] Fancybox overlay detected")
-    except TimeoutException:
-        log("[ERROR] Fancybox overlay never appeared!")
-        debug_dump(driver, "modal_overlay_timeout")
-        log("[DEBUG] Current URL: " + driver.current_url)
-        raise
-    
-    # Wait for fancybox-inner (the actual modal content container) to be visible
-    try:
-        inner = wait.until(EC.visibility_of_element_located(
-            (By.CSS_SELECTOR, ".fancybox-inner")
-        ))
-        log("[DEBUG] Fancybox inner content is visible")
-    except TimeoutException:
-        log("[WARN] Fancybox inner content not detected, continuing anyway...")
-    
-    # Wait for radio buttons to be present
-    try:
-        radio = wait.until(EC.presence_of_element_located(
-            (By.CSS_SELECTOR, "input[name='add_addresses1']")
-        ))
-        log("[DEBUG] Radio buttons found in DOM")
-    except TimeoutException:
-        log("[ERROR] Radio buttons never appeared in DOM!")
-        debug_dump(driver, "radio_buttons_timeout")
-        raise
-    
-    # CRITICAL: Wait for radio buttons to become VISIBLE (not just present)
-    # The modal animates in, so buttons exist but are hidden initially
-    log("[DEBUG] Waiting for radio buttons to become visible...")
-    
-    # Try scrolling within the modal in case there's an inner scroll container
-    try:
-        scroll_container = driver.find_element(By.CSS_SELECTOR, ".stylescrollA, .fancybox-inner")
-        driver.execute_script("arguments[0].scrollTop = 0;", scroll_container)
-        log("[DEBUG] Scrolled modal content to top")
-    except:
-        pass
-    
-    max_attempts = 15  # Try for up to 3 seconds (15 * 0.2s)
-    for attempt in range(max_attempts):
-        try:
-            radio = driver.find_element(By.CSS_SELECTOR, "input[name='add_addresses1']")
-            
-            # Check if it's actually visible with real dimensions
-            is_displayed = radio.is_displayed()
-            size = radio.size
-            location = radio.location
-            
-            log(f"[DEBUG] Attempt {attempt+1}: displayed={is_displayed}, size={size}, location={location}")
-            
-            if is_displayed and size['height'] > 0 and size['width'] > 0:
-                log("[DEBUG] Radio button is now visible with real dimensions!")
-                break
-                
-            time.sleep(0.2)
-            
-        except Exception as e:
-            log(f"[DEBUG] Attempt {attempt+1} check failed: {e}")
-            time.sleep(0.2)
-    else:
-        # If we exhausted all attempts
-        log("[ERROR] Radio buttons never became visible after 3 seconds!")
-        debug_dump(driver, "radio_not_visible")
-        raise TimeoutException("Radio buttons present but never became visible")
-    
-    # Now wait for it to be clickable
-    log("[DEBUG] Waiting for radio button to be clickable...")
-    try:
-        clickable_radio = wait.until(EC.element_to_be_clickable(
-            (By.CSS_SELECTOR, "input[name='add_addresses1']")
-        ))
-        log("[DEBUG] Radio button is now clickable")
-        return clickable_radio
-    except TimeoutException:
-        log("[ERROR] Radio button never became clickable!")
-        debug_dump(driver, "radio_not_clickable")
-        raise
-
 def wait_modal_close(driver, timeout=10):
     """Wait for modal and overlay to disappear."""
     wait = WebDriverWait(driver, timeout)
     wait.until(EC.invisibility_of_element_located(
         (By.CSS_SELECTOR, ".fancybox-overlay")
     ))
-
-
-def _open_and_choose_ship_to_legacy(
-    driver,
-    preferred_radio_id: str = None,
-    preferred_value_contains: str = None,
-    preferred_label_contains: str = None,
-    preferred_account_number: str = None,
-    max_retries: int = 5,
-):
-    """
-    LEGACY — replaced by the rewritten open_and_choose_ship_to below (kept for
-    reference).  Its open-check and radio-visibility check lived in different
-    retry scopes, so a modal that opened briefly and closed again passed the
-    open-check and then hung on the radio wait.
-    """
-    wait = WebDriverWait(driver, 25)
-    
-    for attempt in range(max_retries):
-        try:
-            log(f"[DEBUG] Ship-To modal attempt {attempt + 1}/{max_retries}")
-            
-            # Check for any alerts or error messages first
-            if attempt == 0:  # Only check on first attempt
-                log("[DEBUG] Checking for alerts or error messages...")
-                try:
-                    alerts = driver.find_elements(By.CSS_SELECTOR, ".alert, .error, .warning, [role='alert']")
-                    if alerts:
-                        visible_alerts = [a for a in alerts if a.is_displayed()]
-                        if visible_alerts:
-                            log(f"[WARN] Found {len(visible_alerts)} visible alerts on page!")
-                            for i, alert in enumerate(visible_alerts[:3]):
-                                log(f"[WARN] Alert {i+1}: {alert.text[:100]}")
-                except Exception as e:
-                    log(f"[DEBUG] Error checking alerts: {e}")
-            
-            # Re-find the button on each attempt (avoid stale element)
-            log("[DEBUG] Looking for Ship-To button...")
-            try:
-                shiptos_btn = wait.until(EC.element_to_be_clickable((
-                    By.CSS_SELECTOR, "button.pop-myShipTos-1, button[class*='pop-myShipTos']"
-                )))
-                log(f"[DEBUG] Found Ship-To button with selector: button.pop-myShipTos-1")
-            except TimeoutException:
-                log("[DEBUG] First selector failed, trying XPath...")
-                shiptos_btn = wait.until(EC.element_to_be_clickable((
-                    By.XPATH, "//button[contains(., \"Available Ship-To\") or contains(., \"Ship-To\")]"
-                )))
-                log(f"[DEBUG] Found Ship-To button with XPath")
-            
-            log(f"[DEBUG] Ship-To button text: '{shiptos_btn.text}'")
-            log(f"[DEBUG] Ship-To button is_displayed: {shiptos_btn.is_displayed()}, is_enabled: {shiptos_btn.is_enabled()}")
-            
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", shiptos_btn)
-            log("[DEBUG] Scrolled to Ship-To button")
-            
-            safe_click(driver, shiptos_btn)
-            log("[DEBUG] Clicked Ship-To button")
-            
-            time.sleep(1.5)  # Longer wait for modal to appear
-            log("[DEBUG] Waited 1.5s for modal animation to start")
-            
-            # Verify modal actually opened
-            log("[DEBUG] Checking if modal opened after button click...")
-            try:
-                WebDriverWait(driver, 3).until(EC.presence_of_element_located(
-                    (By.CSS_SELECTOR, ".fancybox-overlay, .fancybox-wrap")
-                ))
-                log("[DEBUG] Modal overlay detected after click")
-                
-                # If we got here, modal opened successfully - break out of retry loop
-                break
-                
-            except TimeoutException:
-                log(f"[WARN] Modal did not open on attempt {attempt + 1}")
-                debug_dump(driver, f"modal_not_opened_attempt_{attempt + 1}")
-                
-                if attempt < max_retries - 1:
-                    # Try refreshing the page for next attempt
-                    log("[INFO] Refreshing page and retrying...")
-                    driver.refresh()
-                    time.sleep(4)  # Longer wait after refresh to let page fully load
-                    
-                    # Wait for page to be ready
-                    WebDriverWait(driver, 15).until(
-                        lambda d: d.execute_script("return document.readyState") == "complete"
-                    )
-                    time.sleep(1)
-                else:
-                    # Last attempt failed
-                    log("[ERROR] All attempts to open modal failed!")
-                    raise TimeoutException("Ship-To modal never opened after multiple attempts")
-        
-        except TimeoutException:
-            if attempt == max_retries - 1:
-                raise
-            log(f"[WARN] Attempt {attempt + 1} failed with timeout, will retry...")
-            continue
-    
-    # Wait for modal to fully open
-    wait_modal_open(driver, timeout=12)
-    
-    # Find and select the radio button
-    all_radios = driver.find_elements(By.CSS_SELECTOR, "input[name='add_addresses1']")
-    chosen_radio = None
-
-    for radio in all_radios:
-        radio_id = radio.get_attribute("id")
-        radio_val = radio.get_attribute("value") or ""
-        
-        # Get the label text
-        try:
-            label = driver.find_element(By.XPATH, f"//label[input[@id='{radio_id}']]")
-            label_text = label.text
-        except NoSuchElementException:
-            label_text = ""
-
-        # Match criteria
-        if preferred_radio_id and radio_id == preferred_radio_id:
-            chosen_radio = radio
-            log(f"[INFO] Matched ship-to by radio ID: {radio_id}")
-            break
-        if preferred_value_contains and preferred_value_contains in radio_val:
-            chosen_radio = radio
-            log(f"[INFO] Matched ship-to by value substring: '{preferred_value_contains}'")
-            break
-        if preferred_label_contains and preferred_label_contains in label_text:
-            chosen_radio = radio
-            log(f"[INFO] Matched ship-to by label substring: '{preferred_label_contains}'")
-            break
-        if preferred_account_number and f"account_number={preferred_account_number}" in radio_val:
-            chosen_radio = radio
-            log(f"[INFO] Matched ship-to by account number: {preferred_account_number}")
-            break
-
-    if chosen_radio is None:
-        # Never gamble on an arbitrary ship-to — a wrong pick here means the
-        # order ships/bills against the wrong account, silently.
-        debug_dump(driver, "shipto_no_match")
-        labels = []
-        for radio in all_radios[:10]:
-            try:
-                rid = radio.get_attribute("id")
-                lab = driver.find_element(By.XPATH, f"//label[input[@id='{rid}']]").text
-                labels.append(f"{rid}: {lab[:80]}")
-            except Exception:
-                continue
-        raise RuntimeError(
-            "No ship-to radio matched THE SOURCING GROUP criteria. "
-            f"Available options: {labels}"
-        )
-
-    # Select the radio button
-    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", chosen_radio)
-    
-    if not chosen_radio.is_selected():
-        # Wait for the specific radio to be clickable
-        try:
-            wait.until(EC.element_to_be_clickable(chosen_radio))
-            log("[DEBUG] Radio button is clickable, attempting click...")
-        except TimeoutException:
-            log("[WARN] Radio button wait timed out, will try clicking anyway...")
-            time.sleep(0.5)
-        
-        # Try to click it
-        try:
-            safe_click(driver, chosen_radio)
-            log("[DEBUG] Radio button clicked successfully")
-        except Exception as e:
-            log(f"[WARN] Regular click failed: {e}, using JavaScript to select radio...")
-            # Fallback: Use JavaScript to directly set the radio as checked
-            driver.execute_script("""
-                arguments[0].checked = true;
-                arguments[0].dispatchEvent(new Event('change', { bubbles: true }));
-                arguments[0].dispatchEvent(new Event('click', { bubbles: true }));
-            """, chosen_radio)
-            log("[DEBUG] Radio button selected via JavaScript")
 
 
 def _dismiss_checkout_preloader(driver, timeout=25) -> None:
@@ -1332,10 +1344,23 @@ def open_and_choose_ship_to(
         except NoSuchElementException:
             label_text = ""
 
+        # The radio id is only a POSITION in the list ('add_addresses-4' = the
+        # fifth entry).  If an address is ever added above it, that id belongs
+        # to another company — so the id counts only when the entry also says
+        # who it is.
+        says_who = bool(
+            (preferred_value_contains and preferred_value_contains in radio_val)
+            or (preferred_label_contains and preferred_label_contains in label_text)
+            or (preferred_account_number and f"account_number={preferred_account_number}" in radio_val))
         if preferred_radio_id and radio_id == preferred_radio_id:
-            chosen_radio = radio
-            log(f"[INFO] Matched ship-to by radio ID: {radio_id}")
-            break
+            if says_who or not (preferred_value_contains or preferred_label_contains
+                                or preferred_account_number):
+                chosen_radio = radio
+                log(f"[INFO] Matched ship-to by radio ID: {radio_id}")
+                break
+            log(f"[WARN] Ship-to entry {radio_id} is no longer the expected company "
+                f"('{label_text[:60]}') — the list has changed; matching by name/account instead.")
+            continue
         if preferred_value_contains and preferred_value_contains in radio_val:
             chosen_radio = radio
             log(f"[INFO] Matched ship-to by value substring: '{preferred_value_contains}'")
@@ -1381,172 +1406,364 @@ def open_and_choose_ship_to(
             log("[DEBUG] Radio button selected via JavaScript")
 
 
-def fill_drop_ship_form(driver, shipto_data: dict):
-    """
-    Fill in the drop ship form with data from the CSV.
-    
-    Args:
-        driver: Selenium WebDriver instance
-        shipto_data: Dict containing address data with keys:
-                     company, attention, street, city, state, zip
-    """
-    wait = WebDriverWait(driver, 15)
+def _dropship_form_values(driver) -> dict:
+    """What the drop-ship form actually holds right now."""
+    try:
+        return driver.execute_script(r"""
+            function v(id){ var e = document.getElementById(id); return e ? String(e.value || '') : null; }
+            return {country: v('fm-shipTo-country'), contact: v('fm-addrbook-contactName'),
+                    addr1: v('fm-shipTo-addr-1'), addr2: v('fm-shipTo-addr-2'), city: v('fm-shipTo-city'),
+                    state: v('fm-shipTo-state'), zip: v('fm-shipTo-zipcode'), email: v('email'),
+                    instructions: v('fm-shipTo-instructions')};
+        """) or {}
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return {}
 
+
+def _type_plain(driver, element_id: str, value: str, wait) -> None:
+    el = wait.until(EC.presence_of_element_located((By.ID, element_id)))
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+    el.clear()
+    if value:
+        el.send_keys(value)
+
+
+def fill_drop_ship_form(driver, shipto_data: dict):
+    """Fill the drop-ship form from the PO's CSV, then read every field back
+    and require it to hold what was typed.
+
+    The old version logged a [WARN] per field it could not set and carried on;
+    here a field that did not take its value stops the order."""
+    wait = WebDriverWait(driver, 15)
     log("[INFO] Filling drop ship form...")
 
-    # Required-field failures are collected and raised at the end — the old
-    # behaviour logged nine [WARN] lines when the form never even opened, then
-    # declared success and let a wrong/blank-address order sail on.
-    failed_required = []
+    country_select = wait.until(EC.element_to_be_clickable((By.ID, "fm-shipTo-country")))
+    Select(country_select).select_by_value("USA")
+    log("[INFO] Set country to United States")
+    time.sleep(1)  # the state dropdown repopulates after the country changes
 
-    # 1. Set Country to United States
-    try:
-        country_select = wait.until(EC.element_to_be_clickable(
-            (By.ID, "fm-shipTo-country")
-        ))
-        Select(country_select).select_by_value("USA")
-        log("[INFO] Set country to United States")
-        time.sleep(1)  # Wait for state dropdown to populate
-    except Exception as e:
-        log(f"[WARN] Failed to set country: {e}")
-        failed_required.append("country")
-    
-    # 2. Fill Contact Name (Column K - shipToCompany)
-    try:
-        contact_name = shipto_data.get('company', '')
-        if contact_name:
-            contact_input = wait.until(EC.presence_of_element_located(
-                (By.ID, "fm-addrbook-contactName")
-            ))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", contact_input)
-            contact_input.clear()
-            contact_input.send_keys(contact_name)
-            log(f"[INFO] Set contact name: {contact_name}")
-    except Exception as e:
-        log(f"[WARN] Failed to set contact name: {e}")
-        failed_required.append("contact name")
-    
-    # 3. Fill Address 1 (Column M - shipToStreet)
-    try:
-        street = shipto_data.get('street', '')
-        if street:
-            addr1_input = wait.until(EC.presence_of_element_located(
-                (By.ID, "fm-shipTo-addr-1")
-            ))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", addr1_input)
-            addr1_input.clear()
-            addr1_input.send_keys(street)
-            log(f"[INFO] Set address 1: {street}")
-    except Exception as e:
-        log(f"[WARN] Failed to set address 1: {e}")
-        failed_required.append("street")
-    
-    # 4. Fill Address 2 (Column L - shipToAttention) - max 50 chars, can be blank
-    try:
-        attention = shipto_data.get('attention', '')
-        if attention:
-            # Truncate to 50 characters if needed
-            attention = attention[:50]
-            addr2_input = wait.until(EC.presence_of_element_located(
-                (By.ID, "fm-shipTo-addr-2")
-            ))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", addr2_input)
-            addr2_input.clear()
-            addr2_input.send_keys(attention)
-            log(f"[INFO] Set address 2: {attention}")
-    except Exception as e:
-        log(f"[WARN] Failed to set address 2: {e}")
-    
-    # 5. Fill City (Column N - shipToCity)
-    try:
-        city = shipto_data.get('city', '')
-        if city:
-            city_input = wait.until(EC.presence_of_element_located(
-                (By.ID, "fm-shipTo-city")
-            ))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", city_input)
-            city_input.clear()
-            city_input.send_keys(city)
-            log(f"[INFO] Set city: {city}")
-    except Exception as e:
-        log(f"[WARN] Failed to set city: {e}")
-        failed_required.append("city")
-    
-    # 6. Select State (Column O - shipToState)
-    try:
-        state_abbrev = shipto_data.get('state', '').upper()
-        if state_abbrev:
-            state_select = wait.until(EC.element_to_be_clickable(
-                (By.ID, "fm-shipTo-state")
-            ))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", state_select)
-            # Select by abbreviation value
-            Select(state_select).select_by_value(state_abbrev)
-            log(f"[INFO] Set state: {state_abbrev}")
-    except Exception as e:
-        log(f"[WARN] Failed to set state: {e}")
-        failed_required.append("state")
-    
-    # 7. Fill Zip Code (Column P - shipToZip)
-    try:
-        zipcode = shipto_data.get('zip', '')
-        if zipcode:
-            # Ensure zip is max 7 characters (some forms have maxlength=7)
-            zipcode = str(zipcode)[:7]
-            zip_input = wait.until(EC.presence_of_element_located(
-                (By.ID, "fm-shipTo-zipcode")
-            ))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", zip_input)
-            zip_input.clear()
-            zip_input.send_keys(zipcode)
-            log(f"[INFO] Set zip code: {zipcode}")
-    except Exception as e:
-        log(f"[WARN] Failed to set zip code: {e}")
-        failed_required.append("zip")
-    
-    # 8. Fill Email field with required addresses
-    try:
-        email_text = "sales@broberry.com"
-        email_input = wait.until(EC.presence_of_element_located(
-            (By.ID, "email")
-        ))
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", email_input)
-        email_input.clear()
-        email_input.send_keys(email_text)
-        log(f"[INFO] Set email: {email_text}")
-    except Exception as e:
-        log(f"[WARN] Failed to set email: {e}")
-    
-    # 9. Fill Special Instructions with FedEx Ground number
-    try:
-        instructions_text = "FedEx Ground 955617339"
-        instructions_input = wait.until(EC.presence_of_element_located(
-            (By.ID, "fm-shipTo-instructions")
-        ))
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", instructions_input)
-        instructions_input.clear()
-        instructions_input.send_keys(instructions_text)
-        log(f"[INFO] Set special instructions: {instructions_text}")
-    except Exception as e:
-        log(f"[WARN] Failed to set special instructions: {e}")
+    contact_name = shipto_data.get('company', '')
+    street = shipto_data.get('street', '')
+    attention = (shipto_data.get('attention', '') or '')[:50]       # field max 50 chars
+    city = shipto_data.get('city', '')
+    state_abbrev = (shipto_data.get('state', '') or '').upper()
+    zipcode = zip5(shipto_data.get('zip', ''))
+    email_text = "sales@broberry.com"
+    instructions_text = "FedEx Ground 955617339"
 
-    if failed_required:
+    _type_plain(driver, "fm-addrbook-contactName", contact_name, wait)
+    _type_plain(driver, "fm-shipTo-addr-1", street, wait)
+    _type_plain(driver, "fm-shipTo-addr-2", attention, wait)
+    _type_plain(driver, "fm-shipTo-city", city, wait)
+    if state_abbrev:
+        state_select = wait.until(EC.element_to_be_clickable((By.ID, "fm-shipTo-state")))
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", state_select)
+        # The list repopulates after the country change — give the option a
+        # moment to exist before deciding the state is not offered.
+        picked = False
+        for _ in range(16):
+            try:
+                Select(driver.find_element(By.ID, "fm-shipTo-state")).select_by_value(state_abbrev)
+                picked = True
+                break
+            except (NoSuchElementException, StaleElementReferenceException):
+                time.sleep(0.5)
+        if not picked:
+            raise tc.OrderAbort(f"State '{state_abbrev}' in the address CSV is not in Wrangler's "
+                                "drop-ship state list. Fix the CSV or place this order by hand.")
+    _type_plain(driver, "fm-shipTo-zipcode", zipcode, wait)
+    _type_plain(driver, "email", email_text, wait)
+    _type_plain(driver, "fm-shipTo-instructions", instructions_text, wait)
+
+    # Read it all back.
+    got = _dropship_form_values(driver)
+
+    def same(a, b):
+        return " ".join(str(a or "").split()).lower() == " ".join(str(b or "").split()).lower()
+
+    want = {"contact": contact_name, "addr1": street, "addr2": attention, "city": city,
+            "state": state_abbrev, "zip": zipcode}
+    bad = []
+    for key, value in want.items():
+        held = got.get(key)
+        if held is None:
+            bad.append(f"{key}: field not found")
+        elif not same(held, value):
+            # the site may cap a field's length; a clean truncation of a long value is fine
+            if value and held and str(value).lower().startswith(str(held).lower()) and len(held) >= 20:
+                log(f"[WARN] Wrangler shortened the {key} field to {len(held)} characters: {held!r}")
+                continue
+            bad.append(f"{key}: wanted {value!r}, form holds {held!r}")
+    if (got.get("country") or "") != "USA":
+        bad.append(f"country: form holds {got.get('country')!r}")
+    if not street or not city or not state_abbrev or not zipcode or not contact_name:
+        bad.append("the address CSV is missing name/street/city/state/ZIP")
+    if bad:
         debug_dump(driver, "dropship_form_failed")
-        raise RuntimeError(
-            f"Drop ship form: required field(s) could not be filled: {', '.join(failed_required)}. "
-            "The form probably never opened — NOT submitting this order."
-        )
+        raise RuntimeError("Drop ship form did not take the address — " + "; ".join(bad)
+                           + ". NOT submitting this order.")
+    log(f"[INFO] Drop ship form filled and verified: {contact_name} | {street} | "
+        f"{city}, {state_abbrev} {zipcode}")
+    return got
 
-    log("[INFO] Drop ship form filled successfully")
+
+# ─── USPS ADDRESS-CORRECTION GUARD (added 2026-12-04) ─────────────────────────
+# At Submit Order Wrangler runs the ship-to past USPS and, when USPS answers
+# with something else, shows "Verify Your Address" (ORIGINAL / SUGGESTED).
+# The script used to take SUGGESTED every time without a word — PO 316841 went
+# out with USPS's ZIP 36507 while the PO (and so the shop order / PM) said
+# 36057, and nobody was told.  A silent USPS change could just as well move an
+# order somewhere else, and Wrangler has no review pause.  So the suggestion is
+# now read and compared with what was entered:
+#   * cosmetic only (case, punctuation, ST/STREET-style abbreviations, a
+#     ZIP+4 on the same 5-digit ZIP)                 -> accepted silently;
+#   * ZIP / city / state / street number / street name changed, state the SAME
+#     and (ZIP within one typo of the entered ZIP, or the city the same)
+#                                                     -> accepted WITH a warning
+#     in the log and in the order's [ORDER_RESULT] detail;
+#   * anything bigger (state changed, or both ZIP and city changed and the ZIP
+#     is not a near-typo), or a suggestion that cannot be read
+#                                                     -> NOT submitted: the
+#     popup is cancelled and the order ends as failed / not placed.
+# Both addresses come from the radio buttons' value attributes, which the
+# site fills as "address1=..||address2=..||city=..||zip=..||state=..";
+# the suggested one falls back to its labelled <em> fields, the entered one
+# to the drop-ship form.
+
+_ADDRESS_NOTES = []     # warnings for the order being submitted (read by process_order)
+
+
+class AddressChangeRefused(tc.OrderAbort):
+    """The USPS suggestion changes the ship-to too much to accept unseen.
+    Continue was NOT clicked — the order was not submitted."""
+
+
+_ADDR_ABBREV = {
+    # street suffixes (USPS Publication 28 standard forms)
+    "STREET": "ST", "STR": "ST", "AVENUE": "AVE", "AV": "AVE", "AVEN": "AVE", "ROAD": "RD",
+    "DRIVE": "DR", "DRV": "DR", "BOULEVARD": "BLVD", "BOUL": "BLVD", "LANE": "LN", "COURT": "CT",
+    "PLACE": "PL", "PARKWAY": "PKWY", "PKY": "PKWY", "HIGHWAY": "HWY", "HIWAY": "HWY",
+    "CIRCLE": "CIR", "TERRACE": "TER", "TRAIL": "TRL", "SQUARE": "SQ", "EXPRESSWAY": "EXPY",
+    "FREEWAY": "FWY", "CENTER": "CTR", "CENTRE": "CTR", "ROUTE": "RTE", "PLAZA": "PLZ",
+    "POINT": "PT", "CROSSING": "XING", "ALLEY": "ALY", "TURNPIKE": "TPKE", "LOOP": "LOOP",
+    "HEIGHTS": "HTS", "JUNCTION": "JCT", "MOUNTAIN": "MTN", "STATION": "STA", "COVE": "CV",
+    # directionals
+    "NORTH": "N", "SOUTH": "S", "EAST": "E", "WEST": "W",
+    "NORTHEAST": "NE", "NORTHWEST": "NW", "SOUTHEAST": "SE", "SOUTHWEST": "SW",
+    # unit designators: which word is used does not move a parcel; the number does
+    "APARTMENT": "#", "APT": "#", "UNIT": "#", "SUITE": "#", "STE": "#", "NO": "#",
+    "BUILDING": "BLDG", "FLOOR": "FL", "ROOM": "RM", "DEPARTMENT": "DEPT",
+    # city words
+    "SAINT": "ST", "FORT": "FT", "MOUNT": "MT",
+    "POST": "PO", "BOX": "BOX",
+}
+
+
+def normalize_address_text(s) -> str:
+    """Address text with every purely cosmetic difference removed: upper case,
+    periods/apostrophes dropped, other punctuation -> space, runs of spaces
+    collapsed, standard USPS abbreviations applied word by word ('Street' ->
+    'ST', 'North' -> 'N', 'Suite'/'Apt'/'#' -> '#')."""
+    t = coerce_str(s).upper().replace("#", " # ")
+    t = re.sub(r"[.'`]", "", t)
+    t = re.sub(r"[^A-Z0-9#]+", " ", t)
+    # ordinal suffixes: "60TH" / "13TH" / "1ST" -> the number (USPS adds them)
+    t = re.sub(r"\b(\d+)(ST|ND|RD|TH)\b", r"\1", t)
+    words = [_ADDR_ABBREV.get(w, w) for w in t.split()]
+    # "P O BOX" / "PO BOX" alike
+    out = " ".join(words).replace("P O BOX", "PO BOX")
+    return out
+
+
+def _street_number(norm_street: str) -> str:
+    """The house number: the first word when it starts with a digit."""
+    first = (norm_street or "").split(" ", 1)[0]
+    return first if first[:1].isdigit() else ""
+
+
+def zip_near_typo(a: str, b: str) -> bool:
+    """Two 5-digit ZIPs that are the same, or one keying slip apart: one digit
+    different, or two neighbouring digits swapped (36057 <-> 36507)."""
+    a, b = re.sub(r"\D", "", a or "")[:5], re.sub(r"\D", "", b or "")[:5]
+    if len(a) != 5 or len(b) != 5:
+        return False
+    diff = [i for i in range(5) if a[i] != b[i]]
+    if len(diff) <= 1:
+        return True
+    return (len(diff) == 2 and diff[1] == diff[0] + 1
+            and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+
+
+def parse_address_radio_value(v) -> dict:
+    """'address1=1 MAIN ST||address2=||city=X||zip=12345||state=AL' -> dict."""
+    out = {}
+    for part in coerce_str(v).split("||"):
+        if "=" in part:
+            k, val = part.split("=", 1)
+            out[k.strip().lower()] = val.strip()
+    return {"addr1": out.get("address1", ""), "addr2": out.get("address2", ""),
+            "city": out.get("city", ""), "state": out.get("state", ""), "zip": out.get("zip", "")}
+
+
+def format_address(a: dict) -> str:
+    a = a or {}
+    street = coerce_str(a.get("addr1")).strip()
+    return f"{street}, {coerce_str(a.get('city')).strip()}, {coerce_str(a.get('state')).strip()} " \
+           f"{coerce_str(a.get('zip')).strip()}".strip()
+
+
+def classify_address_change(entered: dict, suggested: dict):
+    """Compare the address that was entered with USPS's suggestion.
+
+    Returns (verdict, changes): verdict is 'cosmetic' (accept silently),
+    'warn' (accept, but tell a person) or 'refuse' (do not submit); changes
+    names what differs beyond cosmetics.  The address2 line is the drop-ship
+    ATTENTION line here (a person's name), so it is not compared as address —
+    except that a unit USPS moved between the two lines still matches."""
+    e1, e2 = normalize_address_text(entered.get("addr1")), normalize_address_text(entered.get("addr2"))
+    s1, s2 = normalize_address_text(suggested.get("addr1")), normalize_address_text(suggested.get("addr2"))
+    e_city, s_city = normalize_address_text(entered.get("city")), normalize_address_text(suggested.get("city"))
+    e_state = re.sub(r"[^A-Z]", "", coerce_str(entered.get("state")).upper())
+    s_state = re.sub(r"[^A-Z]", "", coerce_str(suggested.get("state")).upper())
+    e_zip, s_zip = zip5(entered.get("zip")), zip5(suggested.get("zip"))
+
+    # The PO often types the place into the wrong field: "HIALEAH, FLORIDA" as
+    # the city, or the city (and state) at the end of the street line.  A
+    # trailing state name/code and a trailing copy of the suggested city are
+    # cosmetic, not a change of address.
+    state_words = {w for w in (e_state, s_state,
+                               normalize_address_text(STATE_ABBREV_MAP.get(e_state, "")),
+                               normalize_address_text(STATE_ABBREV_MAP.get(s_state, ""))) if w}
+
+    def _strip_place(text: str) -> str:
+        t = (text or "").strip()
+        for _ in range(2):
+            for w in sorted(state_words, key=len, reverse=True):
+                if t.endswith(" " + w) or t == w:
+                    t = t[: len(t) - len(w)].strip()
+            if s_city and t.endswith(" " + s_city):
+                t = t[: len(t) - len(s_city)].strip()
+        return t
+
+    city_only_state = not _strip_place(e_city)
+    if city_only_state and s_city and (e1.endswith(" " + s_city) or _strip_place(e1) != e1):
+        # city box held only the state; the real city sits at the end of the street line
+        e_city = s_city if e1.endswith(" " + s_city) else e_city
+    e_city = _strip_place(e_city) or e_city
+    e1 = _strip_place(e1) or e1
+
+    if not (s1 or s2) or not s_city or not s_state or not re.fullmatch(r"\d{5}", s_zip or ""):
+        return "refuse", ["the suggested address could not be read completely"]
+
+    e_streets = {x for x in (e1, f"{e1} {e2}".strip()) if x}
+    s_streets = {x for x in (s1, s2, f"{s1} {s2}".strip(), f"{s2} {s1}".strip()) if x}
+    s_num = next((n for n in (_street_number(s1), _street_number(s2)) if n), "")
+
+    changes = []
+    if not (e_streets & s_streets):
+        e_num = _street_number(e1)
+        changes.append("street number" if e_num and s_num and e_num != s_num else "street")
+    if e_city != s_city:
+        changes.append("city")
+    if e_state != s_state:
+        changes.append("state")
+    if e_zip != s_zip:
+        changes.append("ZIP")
+
+    if not changes:
+        return "cosmetic", []
+    if "state" in changes:
+        return "refuse", changes
+    if "ZIP" in changes and "city" in changes and not zip_near_typo(e_zip, s_zip):
+        return "refuse", changes
+    return "warn", changes
+
+
+def _read_address_popup(driver) -> dict:
+    """What the 'Verify Your Address' popup offers: the entered (ORIGINAL) and
+    SUGGESTED addresses, from the radios' value attributes (suggested falls
+    back to its <em> fields).  Missing pieces come back empty."""
+    got = driver.execute_script(r"""
+        function val(id){ var e = document.getElementById(id); return e ? String(e.value || '') : null; }
+        function txt(id){ var e = document.getElementById(id); return e ? String(e.textContent || '').trim() : ''; }
+        return {orig: val('fm-choutNumbShipTo-orig-s1'), sugg: val('fm-choutNumbShipTo-suggest-s1'),
+                ems: {addr1: txt('adr1-chk-em'), addr2: txt('adr2-chk-em'), city: txt('city-chk-em'),
+                      state: txt('state-chk-em'), zip: txt('zip-chk-em')}};
+    """) or {}
+    sugg = parse_address_radio_value(got.get("sugg")) if got.get("sugg") else {}
+    if not any(sugg.values()):
+        sugg = dict(got.get("ems") or {})
+    orig = parse_address_radio_value(got.get("orig")) if got.get("orig") else {}
+    if not any(orig.values()):
+        form = _dropship_form_values(driver)
+        orig = {k: form.get(k) or "" for k in ("addr1", "addr2", "city", "state", "zip")}
+    return {"entered": orig, "suggested": sugg,
+            "read_from": ("radio values" if got.get("sugg") else "label text" if any(sugg.values()) else "nothing")}
+
+
+def _cancel_address_popup(driver) -> None:
+    """Close 'Verify Your Address' WITHOUT continuing (the site's own Cancel)."""
+    try:
+        btns = driver.find_elements(By.XPATH, "//div[@id='address-chk-verify-2']"
+                                              "//button[contains(@onclick,'cancel_chk_address_popup')]")
+        if btns:
+            safe_click(driver, btns[0])
+        else:
+            driver.execute_script("if (typeof cancel_chk_address_popup === 'function') { cancel_chk_address_popup(); }"
+                                  " else if (window.jQuery && jQuery.fancybox) { jQuery.fancybox.close(); }")
+        log("[INFO] Cancelled the address verification popup — Continue was NOT clicked.")
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        log(f"[WARN] Could not press Cancel on the address popup ({tc.short_err(e)}); "
+            "Continue was NOT clicked either.")
+
+
+def check_usps_suggestion(driver) -> None:
+    """Decide on the USPS suggestion that is showing.  Returns to let the caller
+    press Continue (with a warning recorded in _ADDRESS_NOTES when the ship-to
+    really changed); raises AddressChangeRefused after cancelling the popup
+    when the change is too big to accept unseen."""
+    try:
+        seen = _read_address_popup(driver)
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        _cancel_address_popup(driver)
+        raise AddressChangeRefused(
+            f"Wrangler/USPS suggested a different ship-to, but it could not be read ({tc.short_err(e)}). "
+            "Order NOT submitted — check the address and place this order by hand.")
+    entered, suggested = seen["entered"], seen["suggested"]
+    old, new = format_address(entered), format_address(suggested)
+    verdict, changes = classify_address_change(entered, suggested)
+    log(f"[INFO] USPS address check — entered: {old} | suggested: {new} (read from {seen['read_from']})")
+    if verdict == "cosmetic":
+        log("[INFO] The suggestion differs only in spelling/abbreviation/ZIP+4 — accepted.")
+        return
+    if verdict == "warn":
+        note = (f"Wrangler/USPS changed the ship-to: {old} -> {new}; check the PO and correct the "
+                "shop order/PM if the PO was wrong")
+        log(f"[WARN] ADDRESS CHANGED BY USPS ({', '.join(changes)}): {note}")
+        _ADDRESS_NOTES.append(note)
+        return
+    _cancel_address_popup(driver)
+    what = ", ".join(changes) or "the address"
+    raise AddressChangeRefused(
+        f"Wrangler/USPS wanted to change the ship-to too much to accept unseen ({what}): {old} -> {new}. "
+        "Order NOT submitted — check the address on the PO and place this order by hand.")
 
 
 def handle_address_verification_popup(driver, timeout=10):
     """
     Handle the 'Verify Your Address' popup that may appear after order submission.
-    
+
     This popup shows ORIGINAL and SUGGESTED addresses from USPS verification.
-    We select the SUGGESTED radio button and click Continue.
-    
+    The suggestion is checked first (check_usps_suggestion): a cosmetic one is
+    taken silently, a real but plausible correction is taken with a warning,
+    anything bigger raises AddressChangeRefused with Continue NOT clicked.
+
     Returns True if popup was handled, False if popup didn't appear.
     """
     try:
@@ -1568,28 +1785,28 @@ def handle_address_verification_popup(driver, timeout=10):
             
             if verify_visible:
                 log("[INFO] USPS suggested address corrections detected.")
-                
-                # Select the SUGGESTED radio button
-                try:
-                    suggested_radio = driver.find_element(By.ID, "fm-choutNumbShipTo-suggest-s1")
-                    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", suggested_radio)
-                    
-                    if not suggested_radio.is_selected():
-                        safe_click(driver, suggested_radio)
-                        log("[INFO] Selected SUGGESTED address")
-                        time.sleep(0.3)
-                except NoSuchElementException:
-                    log("[WARN] Could not find SUGGESTED radio button, trying ORIGINAL")
-                    # Fallback to ORIGINAL if SUGGESTED not found
-                    try:
-                        original_radio = driver.find_element(By.ID, "fm-choutNumbShipTo-orig-s1")
-                        if not original_radio.is_selected():
-                            safe_click(driver, original_radio)
-                            log("[INFO] Selected ORIGINAL address")
-                            time.sleep(0.3)
-                    except NoSuchElementException:
-                        log("[WARN] Could not find ORIGINAL radio button either")
-                
+
+                # Read and judge the suggestion BEFORE anything is accepted
+                # (raises AddressChangeRefused, popup cancelled, when too big;
+                # an unreadable suggestion is refused the same way).
+                check_usps_suggestion(driver)
+
+                # Select the SUGGESTED radio button.  (No fallback to ORIGINAL:
+                # the check above judged the SUGGESTED address, and a missing
+                # radio means the suggestion was not readable -> refused.)
+                radios = driver.find_elements(By.ID, "fm-choutNumbShipTo-suggest-s1")
+                if not radios:
+                    _cancel_address_popup(driver)
+                    raise AddressChangeRefused(
+                        "Wrangler/USPS suggested a different ship-to, but its SUGGESTED choice could not be "
+                        "found to select. Order NOT submitted — check the address and place this order by hand.")
+                suggested_radio = radios[0]
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", suggested_radio)
+                if not suggested_radio.is_selected():
+                    safe_click(driver, suggested_radio)
+                    log("[INFO] Selected SUGGESTED address")
+                    time.sleep(0.3)
+
                 # Click Continue button
                 try:
                     continue_btn = driver.find_element(By.ID, "continue_chk_address")
@@ -1631,6 +1848,8 @@ def handle_address_verification_popup(driver, timeout=10):
     except TimeoutException:
         # Popup didn't appear - this is normal for many orders
         return False
+    except AddressChangeRefused:
+        raise                   # Continue was NOT clicked: the order must end as not placed
     except Exception as e:
         log(f"[WARN] Error handling address verification popup: {e}")
         return False
@@ -1638,8 +1857,13 @@ def handle_address_verification_popup(driver, timeout=10):
     return False
 
 
-def submit_checkout(driver, timeout=25):
-    """Submit the order checkout form."""
+def submit_checkout(driver, timeout=25, before_click=None):
+    """Submit the order checkout form.
+
+    before_click() runs after the Submit Order button has been FOUND and the
+    page shows no error banner, immediately before the click — the caller's
+    write-ahead marker goes there, so "the button was never found" is not
+    recorded as "Submit Order was clicked"."""
     wait = WebDriverWait(driver, timeout)
     
     # 1) Find and click the submit button
@@ -1673,8 +1897,13 @@ def submit_checkout(driver, timeout=25):
     
     if submit_btn is None:
         raise RuntimeError("Could not find Submit Order button")
-    
+
+    if _submit_error_banner(driver):
+        raise RuntimeError("Order submission appears to be disabled (error banner shown) — "
+                           "Submit Order was NOT clicked.")
     driver.execute_script("arguments[0].scrollIntoView({block:'center'});", submit_btn)
+    if before_click is not None:
+        before_click()
     safe_click(driver, submit_btn)
     log("[INFO] Clicked Submit Order button")
 
@@ -1730,42 +1959,6 @@ def submit_checkout(driver, timeout=25):
         pass
 
 
-def capture_wrangler_order_id(driver, po_number: str, timeout: int = 30) -> str:
-    """Grab the vendor Order ID right after placement (added 2026-08-31).
-
-    After submit, Wrangler lands on an order page showing 'Order ID: <id>'
-    together with the PO.  Requiring BOTH on the page prevents grabbing some
-    other order's id.  Falls back to the Order History list (same lookup
-    GetOrderId.py uses).  Returns '' when nothing could be found — the
-    GetOrderId.py fallback pass can still fetch it later."""
-    po = str(po_number).strip()
-    end = time.time() + timeout
-    while time.time() < end:
-        try:
-            body = driver.execute_script("return document.body.innerText") or ""
-        except Exception:
-            body = ""
-        if po and po in body:
-            m = re.search(r"Order ID:\s*([A-Za-z0-9]+)", body)
-            if m:
-                return m.group(1)
-        time.sleep(1.0)
-
-    log("[INFO] Order ID not on the post-submit page — checking Order History...")
-    try:
-        driver.get(ORDER_HISTORY_URL)
-        WebDriverWait(driver, 15).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "li.TD-row")))
-        block = driver.find_element(
-            By.XPATH,
-            f"//li[contains(@class,'TD-row') and .//span[em[text()='PO#:'] and contains(., '{po}')]]")
-        sid = block.find_element(By.XPATH, ".//span[em[text()='Order ID:']]").text
-        return sid.replace("Order ID:", "").strip()
-    except Exception as e:
-        log(f"[WARN] Could not find Order ID in Order History either: {type(e).__name__}")
-        return ""
-
-
 def update_order_id_in_excel(excel_path: str, row_index: int, order_id: str) -> bool:
     """Append the vendor Order ID to column M (split orders may hold several
     vendors' IDs, so never overwrite).  Retries around Excel file locks and
@@ -1781,7 +1974,7 @@ def update_order_id_in_excel(excel_path: str, row_index: int, order_id: str) -> 
                 log(f"[INFO] Order ID {order_id} already recorded in column M.")
                 return True
             cell.value = f"{existing} {order_id}".strip()
-            wb.save(excel_path)
+            tsg_runlog.save_workbook(wb, excel_path)    # whole file or nothing — never half a workbook
             log(f"[OK] Column M updated with Wrangler Order ID: {order_id}")
             return True
         except Exception as e:
@@ -1789,7 +1982,7 @@ def update_order_id_in_excel(excel_path: str, row_index: int, order_id: str) -> 
             log(f"[ERROR] Failed to update Excel (attempt {attempt}): {e}")
             time.sleep(2)
     try:
-        fallback = os.path.join(SCRIPT_DIR, "order_ids_fallback.txt")
+        fallback = os.path.join(WORKSPACE_DIR, "order_ids_fallback.txt")
         with open(fallback, "a", encoding="utf-8") as f:
             f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  row={row_index + 2}  order_id={order_id}\n")
         log(f"[WARN] Excel locked/unwritable — Order ID saved to {fallback}")
@@ -1798,247 +1991,145 @@ def update_order_id_in_excel(excel_path: str, row_index: int, order_id: str) -> 
     return False
 
 
-def verify_order_submitted(driver, timeout=60) -> None:
-    """Confirm the checkout actually went through before declaring success.
+def _submit_error_banner(driver) -> bool:
+    try:
+        err = driver.find_element(By.ID, "submit_order_error_text")
+        return bool(driver.execute_script(
+            "return window.getComputedStyle(arguments[0]).display !== 'none';", err))
+    except NoSuchElementException:
+        return False
 
-    The old flow clicked Submit and reported '[OK] Order placed' with no
-    verification at all — a silently failed submit looked identical to a
-    placed order ("Wrangler just stops and moves on").
 
-    Success signals (either):
-      - the browser navigated away from the checkout page (receipt page), or
-      - the Submit Order button is gone/hidden with no loading overlay,
-        on two consecutive polls (page content replaced in place).
-    An error banner, or neither signal within `timeout`, raises.
-    """
-    log("[INFO] Verifying the order actually submitted...")
-    end = time.time() + timeout
-    quiet_polls = 0
-    while time.time() < end:
-        # Error banner → definite failure
+def _submit_button_visible(driver) -> bool:
+    try:
+        btns = driver.find_elements(By.ID, "submit_order") or driver.find_elements(
+            By.XPATH,
+            "//button[contains(@onclick,'validate_checkout_form') or contains(@onclick,'ecat_submit_order')]")
+        return any(b.is_displayed() for b in btns)
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return False
+
+
+def _po_field_value(driver) -> str:
+    try:
+        els = driver.find_elements(By.CSS_SELECTOR, "input#fm-shipTo-po-Order1") or \
+              driver.find_elements(By.CSS_SELECTOR, "input[name='po_order_number[]']")
+        for e in els:
+            if e.is_displayed():
+                return (e.get_attribute("value") or "").strip()
+        return (els[0].get_attribute("value") or "").strip() if els else ""
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        return ""
+
+
+def _click_select_in_shipto_modal(driver, wait) -> None:
+    """Confirm the ship-to choice.  (The old code logged '[WARN] Could not find
+    Select button' and carried on — with no ship-to applied.)"""
+    try:
+        select_btn = wait.until(EC.element_to_be_clickable((
+            By.XPATH, "//button[@onclick='return selected_my_shiptos()']")))
+    except TimeoutException:
+        debug_dump(driver, "shipto_select_missing")
+        raise RuntimeError("The Ship-To popup's Select button never became clickable — "
+                           "the ship-to was NOT applied.")
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", select_btn)
+    safe_click(driver, select_btn)
+    log("[INFO] Clicked Select button")
+    try:
+        wait_modal_close(driver, timeout=12)
+    except TimeoutException:
+        # one more push, then insist
         try:
-            err = driver.find_element(By.ID, "submit_order_error_text")
-            if driver.execute_script(
-                "return window.getComputedStyle(arguments[0]).display !== 'none';", err
-            ):
-                debug_dump(driver, "submit_error_banner")
-                raise RuntimeError("Wrangler shows a submit-order error banner — order NOT placed.")
-        except NoSuchElementException:
-            pass
-
-        url = (driver.current_url or "")
-        if "tp_checkout" not in url:
-            log(f"[OK] Left the checkout page (now at {url}) — order submitted.")
-            return
-
-        # Still on a tp_checkout URL (receipt can share it): check whether the
-        # submit button is gone and nothing is still loading.
-        try:
-            btns = driver.find_elements(By.ID, "submit_order") or driver.find_elements(
-                By.XPATH,
-                "//button[contains(@onclick,'validate_checkout_form') or contains(@onclick,'ecat_submit_order')]",
-            )
-            submit_visible = any(b.is_displayed() for b in btns)
-        except Exception:
-            submit_visible = False
-        try:
-            overlays = driver.find_elements(
-                By.CSS_SELECTOR,
-                ".fancybox-overlay, .blockUI, .loading-overlay, [id^='fs-preloader']",
-            )
-            overlay_visible = any(o.is_displayed() for o in overlays)
-        except Exception:
-            overlay_visible = False
-
-        if not submit_visible and not overlay_visible:
-            quiet_polls += 1
-            if quiet_polls >= 2:
-                log("[OK] Submit button gone and page settled — order submitted.")
-                return
-        else:
-            quiet_polls = 0
-        time.sleep(1.0)
-
-    debug_dump(driver, "submit_unverified")
-    raise RuntimeError(
-        f"Could not confirm the order submitted within {timeout}s — still on the "
-        "checkout page with the Submit button visible. NOT counting this order as placed."
-    )
+            driver.execute_script("arguments[0].click();", select_btn)
+            wait_modal_close(driver, timeout=10)
+        except Exception as e:
+            if tc.is_browser_dead(e):
+                raise
+            debug_dump(driver, "shipto_modal_stuck")
+            raise RuntimeError("The Ship-To popup did not close after Select.")
 
 
 def checkout_and_ship(driver, po_number: str, client_po: str, shipto_data: dict = None,
                       expected_units: int = None):
-    """
-    Navigate to checkout and handle ship-to selection based on address:
-    - If default Sourcing Group address: select radio and proceed normally
-    - If non-default address: select Sourcing Group radio, click Select,
-      click Drop Ship, and fill the drop ship form
-    """
-    # Load the extracted ship-to data for this client PO (unless pre-loaded by caller)
+    """Checkout page up to (NOT including) Submit Order:
+      - default Sourcing Group address: pick its ship-to
+      - any other address: pick Sourcing Group, then Drop Ship + the form
+      - PO number
+      - final quantity gate
+    Every step must show its result before the next one starts."""
     if shipto_data is None:
         shipto_data = load_shipto_data_from_csv(client_po)
-
     if not shipto_data or not shipto_data.get('shipTo'):
         # Safety net: never silently submit to the default Sourcing Group
-        # address when the PO's address data is missing. main() prompts the
-        # user (Try Again / Skip) via wait_for_shipto_data() before calling us.
-        raise RuntimeError(
+        # address when the PO's address data is missing.
+        raise tc.OrderAbort(
             f"No ship-to address available for Client PO {client_po}; "
-            "refusing to submit with the default Sourcing Group address."
-        )
+            "refusing to submit with the default Sourcing Group address.")
 
     is_default_shipto = is_default_sourcing_group_shipto(shipto_data['shipTo'])
-    
-    # 1) Navigate to checkout
+    form_snapshot = {}
+
+    # 1) Navigate to checkout; the inventory-check preloader blocks every click
+    #    until its Continue button is pressed (3-15s).
     driver.get(CHECKOUT_URL)
     wait_ready(driver, timeout=25)
-    
-    # Handle the fs-preloader overlay that checks inventory (takes 3-15 seconds)
-    try:
-        wait = WebDriverWait(driver, 30)
-        
-        # First, wait for the preloader div to appear
-        log("[INFO] Waiting for inventory check preloader...")
-        preloader = wait.until(EC.presence_of_element_located((By.ID, "fs-preloader-1")))
-        
-        # Wait for the "Continue" section to become visible (display: block)
-        # This happens after the inventory check completes
-        log("[INFO] Waiting for Continue button to appear...")
-        continue_section = wait.until(EC.visibility_of_element_located((By.ID, "fs-preload-continue")))
-        
-        # Now wait for the Continue button itself to be present and visible
-        continue_btn = wait.until(EC.visibility_of_element_located((
-            By.XPATH, "//div[@id='fs-preload-continue']//button[@onclick='preloadCloseWindow()']"
-        )))
-        
-        # Try multiple methods to click the button
-        log("[INFO] Clicking Continue button on checkout overlay...")
-        try:
-            # Method 1: Try regular click first
-            continue_btn.click()
-            log("[INFO] Continue button clicked (regular click)")
-        except Exception as e1:
-            log(f"[INFO] Regular click failed: {e1}, trying JavaScript click...")
-            try:
-                # Method 2: Try JavaScript click
-                driver.execute_script("arguments[0].click();", continue_btn)
-                log("[INFO] Continue button clicked (JavaScript click)")
-            except Exception as e2:
-                log(f"[INFO] JavaScript click failed: {e2}, trying direct function call...")
-                try:
-                    # Method 3: Directly execute the onclick function
-                    driver.execute_script("preloadCloseWindow();")
-                    log("[INFO] Continue button clicked (direct function call)")
-                except Exception as e3:
-                    log(f"[WARN] All click methods failed: {e3}")
-        
-        # Wait for the overlay to disappear
-        time.sleep(1)
-        wait_for_overlay_gone(driver, timeout=10)
-        log("[INFO] Checkout overlay dismissed successfully")
-        
-    except TimeoutException:
-        log("[INFO] No Continue overlay found (may have already been dismissed)")
-    
+    handle_bot_check(driver)
+    # Fresh page, fresh cart record: still this order's draft?  (Another
+    # automation on the same account could have activated its own since.)
+    require_active_draft(driver, po_number, "at checkout")
+    log("[INFO] Waiting for inventory check preloader...")
+    _dismiss_checkout_preloader(driver, timeout=30)
     wait = WebDriverWait(driver, 25)
-    
+
+    # 2) Ship-to: always The Sourcing Group account entry
     if is_default_shipto:
-        # OLD WAY: Just select The Sourcing Group radio button and click Select
-        log("[INFO] Default ship-to address detected; using old method (select radio only).")
-        open_and_choose_ship_to(
-            driver,
-            preferred_radio_id="add_addresses-4",
-            preferred_value_contains="store=THE SOURCING GROUP",
-            preferred_label_contains="THE SOURCING GROUP",
-            preferred_account_number="1000263820",
-        )
-        
-        # Click Select button
-        try:
-            select_btn = wait.until(EC.element_to_be_clickable((
-                By.XPATH, "//button[@onclick='return selected_my_shiptos()']"
-            )))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", select_btn)
-            safe_click(driver, select_btn)
-            log("[INFO] Clicked Select button")
-        except TimeoutException:
-            log("[WARN] Could not find Select button")
-        
-        # Wait for modal to close
-        try:
-            wait_modal_close(driver, timeout=12)
-        except TimeoutException:
-            pass
-        
+        log("[INFO] Default ship-to address detected; selecting The Sourcing Group ship-to.")
     else:
-        # NEW WAY: Select The Sourcing Group, click Select, then Drop Ship, then fill form
-        log("[INFO] Non-default ship-to address detected; using new method (Drop Ship form).")
-        
-        # Step 1: Select The Sourcing Group radio button
-        open_and_choose_ship_to(
-            driver,
-            preferred_radio_id="add_addresses-4",
-            preferred_value_contains="store=THE SOURCING GROUP",
-            preferred_label_contains="THE SOURCING GROUP",
-            preferred_account_number="1000263820",
-        )
-        
-        # Step 2: Click Select button
-        try:
-            select_btn = wait.until(EC.element_to_be_clickable((
-                By.XPATH, "//button[@onclick='return selected_my_shiptos()']"
-            )))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", select_btn)
-            safe_click(driver, select_btn)
-            log("[INFO] Clicked Select button")
-        except TimeoutException:
-            log("[WARN] Could not find Select button")
-        
-        # Wait for modal to close
-        try:
-            wait_modal_close(driver, timeout=12)
-        except TimeoutException:
-            pass
-        
+        log("[INFO] Non-default ship-to address detected; using the Drop Ship form.")
+    open_and_choose_ship_to(
+        driver,
+        preferred_radio_id="add_addresses-4",
+        preferred_value_contains="store=THE SOURCING GROUP",
+        preferred_label_contains="THE SOURCING GROUP",
+        preferred_account_number="1000263820",
+    )
+    _click_select_in_shipto_modal(driver, wait)
+
+    if not is_default_shipto:
         wait_for_overlay_gone(driver, timeout=20)
         time.sleep(1)
-        
-        # Step 3: Click Drop Ship button — this MUST succeed for a non-default
-        # address; warning-and-continuing here is how orders went out against
-        # the wrong ship-to.
+        # Drop Ship MUST succeed for a non-default address; warning-and-
+        # continuing here is how orders went out against the wrong ship-to.
         try:
             drop_ship_btn = wait.until(EC.element_to_be_clickable((
-                By.XPATH, "//button[@onclick='BTNaddNewShipToAddress()']"
-            )))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", drop_ship_btn)
-            safe_click(driver, drop_ship_btn)
-            log("[INFO] Clicked Drop Ship button")
-            time.sleep(1)
+                By.XPATH, "//button[@onclick='BTNaddNewShipToAddress()']")))
         except TimeoutException:
             debug_dump(driver, "dropship_btn_missing")
-            raise RuntimeError(
-                "Drop Ship button never became clickable — cannot enter the "
-                "drop-ship address for this order."
-            )
-        
-        # Step 4: Fill in the drop ship form
-        fill_drop_ship_form(driver, shipto_data)
-    
+            raise RuntimeError("Drop Ship button never became clickable — cannot enter the "
+                               "drop-ship address for this order.")
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", drop_ship_btn)
+        safe_click(driver, drop_ship_btn)
+        log("[INFO] Clicked Drop Ship button")
+        time.sleep(1)
+        form_snapshot = fill_drop_ship_form(driver, shipto_data)
+
     wait_for_overlay_gone(driver, timeout=20)
     time.sleep(0.3)
-    
-    # Fill PO number (same for both paths)
+
+    # 3) PO number — typed, then read back
     try:
         po_input = WebDriverWait(driver, 8).until(
-            EC.element_to_be_clickable((By.CSS_SELECTOR, "input#fm-shipTo-po-Order1"))
-        )
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "input#fm-shipTo-po-Order1")))
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", po_input)
         po_input.clear()
         po_input.send_keys(po_number)
     except TimeoutException:
         inputs = wait.until(EC.presence_of_all_elements_located(
-            (By.CSS_SELECTOR, "input[name='po_order_number[]']")
-        ))
+            (By.CSS_SELECTOR, "input[name='po_order_number[]']")))
         for inp in inputs:
             driver.execute_script("arguments[0].scrollIntoView({block:'center'});", inp)
             try:
@@ -2047,183 +2138,637 @@ def checkout_and_ship(driver, po_number: str, client_po: str, shipto_data: dict 
                 inp.send_keys(po_number)
             except TimeoutException:
                 driver.execute_script("arguments[0].value = arguments[1];", inp, po_number)
-    
-    # FINAL QUANTITY GATE: the checkout badge must still match the upload
-    # file exactly.  This is the last line of defense against doubled orders.
+    held = _po_field_value(driver)
+    if held != str(po_number).strip():
+        debug_dump(driver, "po_not_set")
+        raise RuntimeError(f"The PO field holds {held!r} instead of {po_number!r}.")
+    log(f"[INFO] PO number entered and verified: {po_number}")
+
+    # 4) FINAL QUANTITY GATE: the checkout badge must still match the upload
+    #    file exactly.  This is the last line of defense against doubled orders.
     if expected_units is not None:
         verify_wrangler_pad(driver, expected_units, "final pre-submit", settle_timeout=15)
+    if not is_default_shipto:
+        # The drop-ship form must still hold, at the moment of submit, exactly
+        # what was verified when it was filled (compared with that snapshot —
+        # the site may have shortened a long field, which was accepted there).
+        got = _dropship_form_values(driver)
+        changed = [k for k in ("contact", "addr1", "city", "state", "zip")
+                   if " ".join(str(got.get(k) or "").split()).lower()
+                   != " ".join(str(form_snapshot.get(k) or "").split()).lower()]
+        if changed:
+            raise RuntimeError("The drop-ship form no longer holds this order's address "
+                               f"(changed: {', '.join(changed)}; street now {got.get('addr1')!r}).")
 
-    # Auto-submit the order
-    log(f"[INFO] Submitting order for PO '{po_number}' (Client PO {client_po})...")
-    submit_checkout(driver, timeout=25)
-    verify_order_submitted(driver, timeout=60)
-    log(f"[OK] Order submitted successfully!")
-    time.sleep(0.5)
+
+def _history_rows_loaded(driver, timeout=20) -> bool:
+    try:
+        handle_bot_check(driver)
+        WebDriverWait(driver, timeout).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "li.TD-row")))
+        return True
+    except Exception as e:
+        if tc.is_browser_dead(e) or isinstance(e, tc.SiteBlocked):
+            raise
+        return False
+
+
+def lookup_order_id_in_history(driver, po_number: str, max_pages: int = 4):
+    """Wrangler Order ID for this PO from Order History.
+
+    Returns the id; '' when History was READ and does not list the PO; None
+    when History could not be read at all — the two are not the same thing,
+    and only the first is evidence that the order is not there.  Looks at the
+    first page (scrolled, then reloaded once) and then at older pages, as the
+    original Get Order IDs did."""
+    po = str(po_number).strip()
+    try:
+        driver.get(ORDER_HISTORY_URL)
+    except Exception as e:
+        if tc.is_browser_dead(e):
+            raise
+        log(f"[WARN] Order History did not load: {tc.short_err(e)}")
+        return None
+    if not _history_rows_loaded(driver):
+        log("[WARN] Order History did not show its list.")
+        return None
+    xpath_li = (f"//li[contains(@class,'TD-row') and .//span[em[text()='PO#:'] and contains(., '{po}')]]")
+
+    def find():
+        try:
+            block = driver.find_element(By.XPATH, xpath_li)
+            sid = block.find_element(By.XPATH, ".//span[em[text()='Order ID:']]").text
+            return sid.replace("Order ID:", "").strip()
+        except (NoSuchElementException, StaleElementReferenceException):
+            return ""
+
+    oid = find()
+    if oid:
+        return oid
+    driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+    time.sleep(2.5)
+    oid = find()
+    if oid:
+        return oid
+    driver.refresh()
+    if not _history_rows_loaded(driver):
+        log("[WARN] Order History did not come back after a reload.")
+        return None
+    time.sleep(1.5)
+    oid = find()
+    if oid:
+        return oid
+    for _ in range(max_pages):          # older pages
+        try:
+            nxt = driver.find_element(By.ID, "next-link")
+            if not nxt.is_displayed():
+                break
+            safe_click(driver, nxt)
+        except (NoSuchElementException, StaleElementReferenceException):
+            break
+        time.sleep(2.5)
+        if not _history_rows_loaded(driver, timeout=15):
+            return None
+        oid = find()
+        if oid:
+            return oid
+    return ""
+
+
+def submit_and_confirm(driver, po_number: str, expected_units: int) -> str:
+    """Click Submit Order and prove what happened.  Returns the Wrangler Order ID.
+
+    Raises RuntimeError while the order is provably NOT placed (Submit Order
+    was never clicked, or the site answered with its error banner) — safe to
+    retry.  Raises tc.SubmitUncertain once the click has gone out and neither
+    a receipt nor Order History proves the order — never retried: "the page
+    did not seem to move" is not proof of anything.
+
+    The old check treated "the Submit button is gone and nothing is loading"
+    as success.  Wrangler's human-check page replaces the checkout in exactly
+    that way, so a blocked submit was recorded as a placed order."""
+    po = str(po_number).strip()
+
+    # The stock check can start while an order is being prepared; with both on
+    # the account's one order pad, a submit now could send the wrong contents.
+    busy = tc.running_scripts(OTHER_WRANGLER_JOBS)
+    if busy:
+        raise RuntimeError(f"The daily Wrangler stock check started on this PC ({', '.join(busy)}) while "
+                           "this order was being prepared — Submit Order was NOT clicked.")
+
+    def _mark():
+        # Checkpoint at the last possible moment: if the run dies after the
+        # click, the next run must not place the order again.
+        if not tsg_runlog.record_submitting(WORKSPACE_DIR, po, "wrangler"):
+            raise RuntimeError("The placed-orders record could not be written, so Submit Order was "
+                               "NOT clicked (close anything that has placed_orders.json open).")
+
+    log(f"[INFO] Submitting order for PO '{po}'...")
+    _ADDRESS_NOTES.clear()
+    try:
+        submit_checkout(driver, timeout=25, before_click=_mark)
+    except AddressChangeRefused as e:
+        # Continue on the USPS popup was NOT clicked: Wrangler submits only
+        # from that button, so nothing was placed.  Take back the write-ahead
+        # marker and end the order as not placed (OrderAbort: not retried).
+        debug_dump(driver, "usps_address_refused")
+        tsg_runlog.clear_entry(WORKSPACE_DIR, po, "wrangler")
+        raise tc.OrderAbort(str(e))
+    except RuntimeError as e:
+        if "error banner" in str(e):
+            # The site refused the order outright — nothing was placed.
+            debug_dump(driver, "submit_error_banner")
+            tsg_runlog.clear_entry(WORKSPACE_DIR, po, "wrangler")
+            raise RuntimeError("Wrangler shows a submit-order error banner — order NOT placed.")
+        raise
+
+    end = time.time() + 90
+    while time.time() < end:
+        if handle_bot_check(driver):
+            end = max(end, time.time() + 60)    # the check used up the window; look again
+            continue
+        try:
+            body = driver.execute_script("return document.body.innerText") or ""
+        except Exception as e:
+            if tc.is_browser_dead(e):
+                raise
+            body = ""
+        # The receipt: the checkout is gone (no Submit Order button) AND the
+        # page shows this PO with an Order ID.  (The PO alone proves nothing —
+        # the header prints the draft's name, which IS the PO, on every page.)
+        if po and po in body and not _submit_button_visible(driver):
+            m = re.search(r"Order ID:\s*([A-Za-z0-9]{6,})", body)
+            if m:
+                log(f"[OK] Receipt shows PO {po} with Order ID {m.group(1)}.")
+                return m.group(1)
+        if _submit_error_banner(driver):
+            debug_dump(driver, "submit_error_banner")
+            tsg_runlog.clear_entry(WORKSPACE_DIR, po, "wrangler")
+            raise RuntimeError("Wrangler shows a submit-order error banner — order NOT placed.")
+        time.sleep(1.0)
+
+    # No receipt.  Order History is the only other proof this script can get —
+    # and "not listed" is not proof of the opposite (it can lag, or fail to
+    # load), so nothing is ever re-submitted from here.  The vendor's
+    # acknowledgment e-mail (VerifyOrders) or a person settles it.
+    debug_dump(driver, "submit_no_receipt")
+    order_id = lookup_order_id_in_history(driver, po)
+    if order_id:
+        log(f"[OK] No receipt page, but Order History lists PO {po} as Order ID {order_id}.")
+        return order_id
+    raise tc.SubmitUncertain(
+        "Submit Order was clicked; no receipt appeared and Order History "
+        + ("could not be read" if order_id is None else "does not list this PO yet"))
 
 
 
-def main():
-    """Main automation script that places orders with Wrangler."""
+def recover_wrangler(session, why: str = "") -> None:
+    """Get back to a usable, signed-in session after a failed attempt.
+    A dead browser means a fresh login (which needs the operator); otherwise
+    clear the human check / an expired session and close stray popups."""
+    if _REFUSED:        # the site turned this run away: do not go back to it
+        return
+    if not session.alive():
+        session.restart(why or "the browser window is gone")
+        return
+    driver = session.driver
+    try:
+        handle_bot_check(driver)
+        try:
+            driver.execute_script(
+                "try { if (window.jQuery && jQuery.fancybox) { jQuery.fancybox.close(); } } catch (e) {}"
+                "try { if (typeof preloadCloseWindow === 'function') { preloadCloseWindow(); } } catch (e) {}")
+        except Exception as e:
+            if tc.is_browser_dead(e):
+                raise
+        driver.get(BATCH_ORDER_URL)
+        wait_ready(driver, timeout=25)
+        handle_bot_check(driver)
+        if _login_form_showing(driver) or not _logged_in(driver):
+            log("[RECOVER] The Wrangler session expired — signing in again.")
+            login_then_park(driver)
+    except Exception as e:
+        if not session.alive():
+            session.restart("the browser died during recovery")
+            return
+        log(f"[RECOVER] Recovery hit a problem ({tc.short_err(e)}) — the next order will try again.")
+
+
+def _safe_recover(session, why: str) -> None:
+    try:
+        recover_wrangler(session, why)
+    except Exception as e:
+        log(f"[RECOVER] Recovery raised ({tc.short_err(e)}) — the next order will try again.")
+
+
+def prepare_order(driver, draft_name: str, client_po: str, shipto_data: dict,
+                  upload_path: str, expected_units: int) -> None:
+    """Everything up to (not including) Submit Order, each step verified."""
+    ship_date = get_next_business_day()
+    tc.run_step(driver, "open the order menu", lambda: open_order_menu(driver), attempts=3)
+    tc.run_step(driver, "create/activate the draft",
+                lambda: create_new_draft(driver, draft_name, ship_date), attempts=2,
+                recover=lambda: (driver.get(BATCH_ORDER_URL), wait_ready(driver, timeout=25),
+                                 open_order_menu(driver)))
+
+    # WHICH draft is active?  create_new_draft carries on even when saving the
+    # draft failed, and the pad guard below clears whatever is active — so
+    # prove, on a freshly loaded page, that the account's order pad is THIS
+    # order's draft before anything is cleared or uploaded.
+    def _load_and_check_draft():
+        driver.get(BATCH_ORDER_URL)
+        wait_ready(driver, timeout=25)
+        handle_bot_check(driver)
+        require_active_draft(driver, draft_name, "after creating the draft")
+
+    tc.run_step(driver, "confirm the order pad is this order's draft", _load_and_check_draft, attempts=1)
+
+    # CART GUARD: if the draft name already existed, the site just RESUMED that
+    # draft — leftover items and all.  Clear before uploading so quantities can
+    # never stack across restarts.
+    tc.run_step(driver, "start from an empty order pad", lambda: ensure_fresh_wrangler_pad(driver),
+                done=lambda: wrangler_pad_units(driver) == 0, attempts=2, skip_if_done=False,
+                verify_timeout=10)
+
+    def _upload_and_verify():
+        upload_batch_order(driver, upload_path)
+        try:
+            verify_wrangler_pad(driver, expected_units, "after upload")
+        except RuntimeError as e:
+            said = _visible_site_messages(driver)
+            raise RuntimeError(str(e) + (f" Wrangler says: {said}" if said else ""))
+
+    tc.run_step(driver, "upload the batch file", _upload_and_verify,
+                done=lambda: wrangler_pad_units(driver) == expected_units, attempts=2,
+                skip_if_done=False, recover=lambda: wrangler_clear_pad(driver))
+
+    tc.run_step(driver, "checkout: ship-to, PO, quantity gate",
+                lambda: checkout_and_ship(driver, draft_name, client_po, shipto_data,
+                                          expected_units=expected_units),
+                attempts=2)
+
+
+def process_order(session, order: dict, report) -> None:
+    """One order, start to finish, with retries.  Never raises for an
+    order-level problem — the outcome goes into the report and the run moves on."""
+    t0 = time.time()
+    draft_name, client_po = order["po"], order["client_po"]
     log("")
-    log("="*60)
+    log(f"[{order['n']}/{order['total']}] Processing Order:")
+    log(f"  - PO Number: {draft_name}")
+    log(f"  - Client PO: {client_po}")
+    log(f"  - Order File: {order['order_no']}")
+
+    # Look at the record again at the moment of placing: the pre-flight read it
+    # once, but the sheet can list the same PO on two rows, and an earlier row
+    # of THIS run may have placed it since.
+    prior = tsg_runlog.already_placed(WORKSPACE_DIR, draft_name, "wrangler")
+    if prior:
+        if tsg_runlog.entry_status(prior) == tsg_runlog.STATUS_PLACED:
+            log(f"[SKIP] PO {draft_name} was placed with Wrangler earlier in this run "
+                f"(Order ID: {prior.get('order_id') or 'n/a'}) — the sheet lists it more than once.")
+            report.add(draft_name, client_po, "already_placed", "listed more than once in the sheet",
+                       prior.get("order_id", ""), seconds=time.time() - t0)
+        else:
+            log(f"[NEEDS_CHECK] PO {draft_name}: an earlier submit of this PO was never confirmed — "
+                "not placing it again.")
+            report.add(draft_name, client_po, "unconfirmed",
+                       "earlier submit never confirmed — check Wrangler's Order History",
+                       seconds=time.time() - t0)
+        return
+    # ...and for the same customer PO under another column-G text (an earlier
+    # row of this run, or an earlier batch).
+    held = tc.order_hold("wrangler", WORKSPACE_DIR, draft_name, client_po)
+    if held:
+        report.add(draft_name, client_po, "held", held, seconds=time.time() - t0)
+        return
+
+    # Require ship-to data BEFORE touching the vendor site so a missing
+    # address CSV can be fixed (Try Again) or the order skipped cleanly.
+    shipto_data = wait_for_shipto_data(client_po)
+    if shipto_data is None:
+        report.add(draft_name, client_po, "skipped", "no ship-to address CSV (skipped)",
+                   seconds=time.time() - t0)
+        return
+
+    try:
+        upload_path = find_wrangler_upload_file(order["order_no"])
+    except FileNotFoundError as e:
+        log(f"[ORDER_ERROR] {draft_name}: {e}")
+        report.add(draft_name, client_po, "failed", str(e), seconds=time.time() - t0)
+        return
+    expected_units = expected_units_from_upload_file(upload_path)
+    log(f"[INFO] Upload file {os.path.basename(upload_path)} expects {expected_units} unit(s).")
+    if expected_units <= 0:
+        report.add(draft_name, client_po, "failed",
+                   f"could not read quantities from {os.path.basename(upload_path)}",
+                   seconds=time.time() - t0)
+        return
+
+    last_err = None
+    for attempt in range(1, tc.ORDER_ATTEMPTS + 1):
+        if attempt > 1:
+            log(f"[RECOVER] Retrying {draft_name} (attempt {attempt}/{tc.ORDER_ATTEMPTS})...")
+        try:
+            # Checked HERE, after any address prompt: the stock check may have
+            # started while this order was waiting for an answer.
+            if not _wait_for_other_wrangler_jobs():
+                report.add(draft_name, client_po, "failed",
+                           "the Wrangler stock check was still running on this PC — not sent",
+                           seconds=time.time() - t0)
+                return
+            if not session.alive():
+                session.restart("the browser window is gone")
+            driver = session.driver
+            prepare_order(driver, draft_name, client_po, shipto_data, upload_path, expected_units)
+
+            if tc.DRY_RUN:
+                log(f"[DRY_RUN] {draft_name}: every pre-submit check passed — {expected_units} unit(s) "
+                    f"for Client PO {client_po}. Submit skipped.")
+                shot = tc.review_screenshot(driver, WORKSPACE_DIR, "wrangler", draft_name)
+                if shot:
+                    log(f"[DRY_RUN] Checkout screenshot: {shot}")
+                try:
+                    wrangler_clear_pad(driver)
+                except Exception as e:
+                    if tc.is_browser_dead(e):
+                        raise
+                    log(f"[WARN] Could not empty the pad after the dry run: {tc.short_err(e)}")
+                report.add(draft_name, client_po, "dry_run_ok",
+                           "all checks passed; submit skipped (dry run)", seconds=time.time() - t0)
+                return
+
+            order_id = submit_and_confirm(driver, draft_name, expected_units)
+            tsg_runlog.record_placed(WORKSPACE_DIR, draft_name, "wrangler", order_id)
+            log(f"[OK] Order {draft_name} placed — Wrangler Order ID {order_id}.")
+            update_order_id_in_excel(EXCEL_PATH, order["idx"], order_id)
+            # A ship-to USPS changed (and the script accepted) is named in the
+            # order's result, so the PO / shop order / PM can be corrected.
+            warn = "; ".join("WARNING: " + n for n in _ADDRESS_NOTES)
+            if warn:
+                log(f"[WARN] PO {draft_name} was placed, but {warn}")
+            report.add(draft_name, client_po, "placed", warn, order_id, seconds=time.time() - t0)
+            time.sleep(1.5)     # let the site settle before the next order
+            return
+
+        except tc.SubmitUncertain as e:
+            note = str(e) + "".join("; WARNING: " + n for n in _ADDRESS_NOTES)
+            log(f"[ORDER_ERROR] {draft_name}: {note}")
+            tsg_runlog.record_unconfirmed(WORKSPACE_DIR, draft_name, "wrangler", note)
+            log("[WARNING] Recorded as NEEDS CHECK. It will not be placed again automatically;")
+            log("[WARNING] 'Get Order IDs' settles it once Wrangler's Order History lists the PO.")
+            report.add(draft_name, client_po, "unconfirmed", note, seconds=time.time() - t0)
+            _safe_recover(session, note)
+            return
+
+        except tc.OrderAbort as e:
+            log(f"[ORDER_ERROR] {draft_name} (Client PO {client_po}): {e}")
+            report.add(draft_name, client_po, "failed", str(e), seconds=time.time() - t0)
+            _safe_recover(session, str(e))
+            return
+
+        except tc.SiteBlocked as e:
+            # Wrangler's site turned the connection away (a VPN).  Not retried,
+            # and nothing else goes to the site in this run (see main()).
+            entry = tsg_runlog.already_placed(WORKSPACE_DIR, draft_name, "wrangler")
+            if tsg_runlog.entry_status(entry) == tsg_runlog.STATUS_SUBMITTING:
+                note = f"Submit Order had been clicked when the site turned the connection away. {e}"
+                tsg_runlog.record_unconfirmed(WORKSPACE_DIR, draft_name, "wrangler", note)
+                log(f"[ORDER_ERROR] {draft_name}: {note}")
+                log("[WARNING] Recorded as NEEDS CHECK. It will not be placed again automatically;")
+                log("[WARNING] 'Get Order IDs' settles it once Wrangler's Order History lists the PO.")
+                report.add(draft_name, client_po, "unconfirmed", note, seconds=time.time() - t0)
+            else:
+                log(f"[ORDER_ERROR] {draft_name} (Client PO {client_po}): not placed. {e}")
+                report.add(draft_name, client_po, "failed", f"not placed — {e}", seconds=time.time() - t0)
+            return
+
+        except Exception as e:
+            last_err = e
+            log(f"[ORDER_ERROR] {draft_name} (Client PO {client_po}) attempt {attempt}/{tc.ORDER_ATTEMPTS}: "
+                f"{tc.short_err(e)}")
+            if not tc.is_browser_dead(e):
+                traceback.print_exc()
+                try:
+                    debug_dump(session.driver, f"order_{client_po}")
+                except Exception:
+                    pass
+            # If Submit Order had already been clicked, this is NOT retryable.
+            entry = tsg_runlog.already_placed(WORKSPACE_DIR, draft_name, "wrangler")
+            if tsg_runlog.entry_status(entry) == tsg_runlog.STATUS_SUBMITTING:
+                note = (f"the run failed right after Submit Order was clicked: {tc.short_err(e)}"
+                        + "".join("; WARNING: " + n for n in _ADDRESS_NOTES))
+                tsg_runlog.record_unconfirmed(WORKSPACE_DIR, draft_name, "wrangler", note)
+                log("[WARNING] Submit Order had already been clicked — recorded as NEEDS CHECK, not retrying.")
+                report.add(draft_name, client_po, "unconfirmed", note, seconds=time.time() - t0)
+                _safe_recover(session, note)
+                return
+            if _REFUSED:    # the site turned the run away somewhere inside this attempt: no second one
+                report.add(draft_name, client_po, "failed", f"not placed — {_REFUSED}", seconds=time.time() - t0)
+                return
+            if tc.DEBUG and session.alive():
+                if debug_hold(session.driver, f"Order {draft_name} failed mid-flow: {tc.short_err(e)}") == "abort":
+                    raise KeyboardInterrupt("aborted from the debug hold")
+            _safe_recover(session, tc.short_err(e))
+
+    report.add(draft_name, client_po, "failed",
+               f"{tc.short_err(last_err)} (after {tc.ORDER_ATTEMPTS} attempt(s))", seconds=time.time() - t0)
+
+
+# The daily Wrangler stock check on this PC (BroberryALL\VendorScripts\Wrangler\
+# StockAutomate, weekdays ~8:00-9:05) signs in to the same Wrangler account and
+# keeps its own draft ("Inventory Automate") ACTIVE to probe stock.  Wrangler's
+# active draft / cart is one record per ACCOUNT, not per browser — two
+# automations on it at once could put the stock check's items into a customer
+# order (or ours into its draft).  So orders wait until it has finished.
+OTHER_WRANGLER_JOBS = ("WR_Stock.py", "wr_stock_dates.py", "wr_daily.py")
+
+
+def _wait_for_other_wrangler_jobs() -> bool:
+    return tc.wait_while_running(
+        OTHER_WRANGLER_JOBS, "The daily Wrangler stock check",
+        "It uses the same Wrangler account and order pad, so placing orders now could mix its items "
+        "into an order.", max_minutes=90)
+
+
+def main() -> int:
+    """Places the Wrangler orders in Processed_orders.xlsx."""
+    log("")
+    log("=" * 60)
     log("*** WRANGLER B2B ORDER AUTOMATION SCRIPT ***")
-    log("="*60)
+    log("=" * 60)
     log(f"Script started at: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     log(f"Excel file: {EXCEL_PATH}")
     log(f"PDF directory: {PDFS_DIR}")
-    log("="*60)
-    
-    # Clean up old debug files from previous runs
-    cleanup_old_debug_files()
-    log("")
-    
-    options = webdriver.ChromeOptions()
-    if TSG_DEBUG:
-        options.add_argument(f"--remote-debugging-port={DEBUG_PORT}")
-        log(f"[DEBUG] TSG_DEBUG on — Chrome DevTools will listen on 127.0.0.1:{DEBUG_PORT}")
-    driver = webdriver.Chrome(options=options)
+    log("=" * 60)
+    tc.mode_banner("wrangler")
+    if tc.BROWSER_MODE == "headless":
+        log("[MODE] Wrangler needs a real window for its human check — using Background mode "
+            "(window parked off-screen after login) instead of headless.")
+    tc.prune_debug(WORKSPACE_DIR)
+    tc.set_blocker_check(handle_bot_check)
+    report = tc.RunReport("wrangler", WORKSPACE_DIR)
+
+    if not os.path.isfile(EXCEL_PATH):
+        return tc.fatal("wrangler", f"Processed_orders.xlsx not found at {EXCEL_PATH}")
+    if tc.preflight_stop("wrangler", WORKSPACE_DIR, EXCEL_PATH):
+        return tc.EXIT_FATAL
     try:
-        log("[INFO] Logging in to Wrangler B2B...")
-        try:
-            login(driver)
-        except Exception as e:
-            log(f"[ERROR] Wrangler login failed: {e}")
-            debug_dump(driver, "login_failed")
-            debug_hold(driver, f"Login failed: {e}")
-            raise
-        log("[OK] Login successful!")
-        
         log("[INFO] Loading Excel file...")
         df = pd.read_excel(EXCEL_PATH, engine="openpyxl", dtype=str)
-        col_g = df.columns[6]   # draft-name / PO column
-        col_d = df.columns[3]   # Client PO # (used to locate PDFs_DIR\\<Client PO #>.csv)
-        col_j = df.columns[9]   # the raw order field
-        col_k = df.columns[10]  # brand column – only process rows containing "Wrangler"
-
-        # Filter to only rows where column K contains "Wrangler" (case-insensitive).
-        # NOTE: original sheet indices are kept (no reset_index) — they are what
-        # update_order_id_in_excel needs to hit the right row in column M.
-        df = df[df[col_k].fillna("").str.contains("Wrangler", case=False, na=False)]
-
-        # track which row/index and PO we processed / skipped
-        processed = []
-        skipped = []
-
-        total_orders = len(df)
-        log("")
-        log("="*60)
-        log(f"[INFO] Starting Order Placement - {total_orders} Wrangler orders to process")
-        log("="*60)
-
-        # Place all orders
-        for order_num, (idx, row) in enumerate(df.iterrows(), 1):
-            draft_name  = coerce_str(row[col_g])
-            client_po   = coerce_str(row[col_d])
-            order_field = row[col_j]
-            m = re.search(r"\d+", order_field)
-            if not m:
-                raise ValueError(f"Cannot parse order number from '{order_field}'")
-            order_no  = m.group()
-            ship_date = get_next_business_day()
-            
-            log("")
-            log(f"[{order_num}/{total_orders}] Processing Order:")
-            log(f"  - PO Number: {draft_name}")
-            log(f"  - Client PO: {client_po}")
-            log(f"  - Order File: {order_no}")
-
-            # CHECKPOINT: skip orders this vendor already placed (survives
-            # crashes/restarts; vendor-aware so split orders are safe).
-            prior = tsg_runlog.already_placed(SCRIPT_DIR, draft_name, "wrangler")
-            if prior:
-                log(f"[SKIP] {draft_name} already placed with Wrangler on {prior.get('when','?')} "
-                    f"(Order ID: {prior.get('order_id') or 'n/a'}).")
-                processed.append((idx, draft_name, client_po))
-                continue
-
-            # Require ship-to data BEFORE touching the vendor site so a
-            # missing address CSV can be fixed (Try Again) or the order
-            # skipped cleanly from the TSG app.
-            shipto_data = wait_for_shipto_data(client_po)
-            if shipto_data is None:
-                skipped.append((idx, draft_name, client_po))
-                log(f"[SKIP] Order {draft_name} (Client PO {client_po}) skipped — no address CSV.")
-                continue
-
-            try:
-                open_order_menu(driver)
-                create_new_draft(driver, draft_name, ship_date)
-
-                # CART GUARD: if the draft name already existed, the site just
-                # RESUMED that draft — leftover items and all.  Clear before
-                # uploading so quantities can never stack across restarts.
-                ensure_fresh_wrangler_pad(driver)
-
-                upload_path = upload_batch_order(driver, order_no)
-                expected_units = expected_units_from_upload_file(upload_path)
-                log(f"[INFO] Upload file expects {expected_units} unit(s).")
-                verify_wrangler_pad(driver, expected_units, "after upload")
-
-                checkout_and_ship(driver, draft_name, client_po, shipto_data,
-                                  expected_units=expected_units)
-            except Exception as e:
-                log(f"[ORDER_ERROR] {draft_name} (Client PO {client_po}): {e}")
-                import traceback as _tb
-                _tb.print_exc()
-                debug_dump(driver, f"order_{client_po}")
-                action = debug_hold(driver, f"Order {draft_name} failed mid-flow: {e}")
-                if action != "continue":
-                    raise
-                skipped.append((idx, draft_name, client_po))
-                continue
-
-            # Record the placement checkpoint IMMEDIATELY (before ID capture:
-            # even if the capture hiccups, a re-run must never re-place this).
-            tsg_runlog.record_placed(SCRIPT_DIR, draft_name, "wrangler")
-
-            # Capture the vendor Order ID right now instead of relying on the
-            # end-of-pipeline GetOrderId pass (which never runs if a later
-            # vendor script crashes).
-            order_id = capture_wrangler_order_id(driver, draft_name)
-            if order_id:
-                log(f"[OK] Wrangler Order ID captured at placement: {order_id}")
-                update_order_id_in_excel(EXCEL_PATH, idx, order_id)
-                tsg_runlog.record_placed(SCRIPT_DIR, draft_name, "wrangler", order_id)
-            else:
-                log("[WARN] Order ID not captured — the Get Order IDs step can still fetch it later.")
-
-            processed.append((idx, draft_name, client_po))
-            log(f"[OK] Order {draft_name} placed successfully!")
-
-            # Small pause between orders to let system settle
-            time.sleep(2)
-
-        # Final summary
-        log("")
-        log("="*60)
-        log("*** ORDER PLACEMENT COMPLETE ***")
-        log("="*60)
-        log(f"Total Orders Placed: {len(processed)}")
-        if skipped:
-            log(f"Orders Skipped (missing address CSV): {len(skipped)}")
-            for _, dn, cpo in skipped:
-                log(f"  - {dn} (Client PO {cpo})")
-        log(f"Excel File: {EXCEL_PATH}")
-        log("")
-        log("[INFO] Use 'Get Order IDs' button to fetch Order IDs after placement")
-        log("="*60)
-
     except Exception as e:
-        log("")
-        log("="*60)
-        log("[ERROR] Script encountered an error!")
-        log(f"[ERROR] {str(e)}")
-        log("="*60)
-        raise
+        return tc.fatal("wrangler", f"Could not read {EXCEL_PATH}", e)
+    col_g = df.columns[6]   # draft-name / PO column
+    col_d = df.columns[3]   # Client PO # (address CSV: pdfs\<Client PO #>.csv)
+    col_j = df.columns[9]   # the raw order field
+    col_k = df.columns[10]  # vendor column – only rows containing "Wrangler"
+    # NOTE: original sheet indices are kept (no reset_index) — they are what
+    # update_order_id_in_excel needs to hit the right row in column M.
+    df = df[df[col_k].fillna("").str.contains("Wrangler", case=False, na=False)]
+    col_m = df.columns[12] if len(df.columns) > 12 else None    # order number(s) in the vendor's system
+
+    def col_m_text(row):
+        return coerce_str(row[col_m]) if col_m is not None else ""
+
+    # ── Pre-flight: decide what there is to do BEFORE opening a browser ──────
+    todo = []
+    for idx, row in df.iterrows():
+        draft_name = coerce_str(row[col_g])
+        client_po = coerce_str(row[col_d])
+        if not draft_name:
+            log(f"[SKIP] Row {idx + 2}: blank PO in column G (PM number not entered yet).")
+            report.add(f"(row {idx + 2})", client_po, "failed", "no PM number in column G yet")
+            continue
+        # CHECKPOINT: skip orders this vendor already placed (survives
+        # crashes/restarts; vendor-aware so split orders are safe).
+        prior = tsg_runlog.already_placed(WORKSPACE_DIR, draft_name, "wrangler")
+        state = tsg_runlog.entry_status(prior)
+        if state == tsg_runlog.STATUS_PLACED:
+            log(f"[SKIP] {draft_name} already placed with Wrangler on {prior.get('when', '?')} "
+                f"(Order ID: {prior.get('order_id') or 'n/a'}).")
+            # A run that died between recording the order and saving the
+            # sheet left column M empty: put the number in now.
+            owed = tc.backfill_due(prior, col_m_text(row))
+            if owed:
+                log(f"[RECOVER] {draft_name}: Wrangler order {owed} is in the record but not in column M — "
+                    "writing it now.")
+                update_order_id_in_excel(EXCEL_PATH, idx, owed)
+            report.add(draft_name, client_po, "already_placed", order_id=prior.get("order_id", ""))
+            continue
+        if state in (tsg_runlog.STATUS_SUBMITTING, tsg_runlog.STATUS_UNCONFIRMED):
+            log(f"[NEEDS_CHECK] {draft_name}: Submit Order was clicked on {prior.get('when', '?')} but never "
+                f"confirmed ({prior.get('note', 'no detail')}). NOT placing it again — run 'Get Order IDs' "
+                "or check Wrangler's Order History.")
+            report.add(draft_name, client_po, "unconfirmed",
+                       "earlier submit never confirmed — run Get Order IDs / check Order History")
+            continue
+        # Second line of defence: the record knows nothing about this order,
+        # but the sheet may (record lost, or column G changed after placing).
+        verdict, in_sheet = tc.sheet_says_placed(coerce_str(row[col_k]), col_m_text(row), WORKSPACE_DIR)
+        if verdict == "placed":
+            log(f"[SKIP] {draft_name}: column M already shows '{in_sheet}' — not placing it again. "
+                "(Empty column M on this row if it really has to be placed.)")
+            report.add(draft_name, client_po, "already_placed",
+                       "column M already has an order number", order_id=in_sheet)
+            continue
+        if verdict == "unknown":
+            log(f"[NEEDS_CHECK] {draft_name}: column M shows '{in_sheet}' on a row shared with another vendor, "
+                "and there is no placed-orders record to say whose number it is. NOT placing it — "
+                "check Wrangler's Order History, or run 'Check Orders vs Vendor E-mails' to rebuild the record.")
+            report.add(draft_name, client_po, "failed",
+                       "column M has an order number but the placed-orders record is missing — check before placing")
+            continue
+        # Third: the same CUSTOMER PO already with Wrangler under another
+        # column-G text, or a PM number the Broberry admin does not confirm.
+        held = tc.order_hold("wrangler", WORKSPACE_DIR, draft_name, client_po)
+        if held:
+            report.add(draft_name, client_po, "held", held)
+            continue
+        m = re.search(r"\d+", coerce_str(row[col_j]))
+        if not m:
+            log(f"[ORDER_ERROR] {draft_name}: cannot read the order number from column J "
+                f"('{coerce_str(row[col_j])}').")
+            report.add(draft_name, client_po, "failed", "column J has no order number")
+            continue
+        todo.append({"idx": idx, "po": draft_name, "client_po": client_po, "order_no": m.group()})
+
+    todo = tc.apply_order_limit(todo, report)      # may leave nothing (every pending order held back)
+    if not todo:
+        log("[INFO] No Wrangler orders left to place — not opening a browser.")
+        return report.finish()
+    for n, o in enumerate(todo, 1):
+        o["n"], o["total"] = n, len(todo)
+    log("")
+    log("=" * 60)
+    log(f"[INFO] Starting Order Placement - {len(todo)} Wrangler order(s) to process")
+    log("=" * 60)
+    for o in todo:
+        try:
+            f = os.path.basename(find_wrangler_upload_file(o["order_no"]))
+        except FileNotFoundError:
+            f = "MISSING upload file"
+        log(f"  - {o['po']} (client {o['client_po']}): {f}")
+
+    try:
+        require_credentials()
+    except SystemExit as e:
+        log(str(e))
+        return tc.EXIT_FATAL
+
+    if not _wait_for_other_wrangler_jobs():
+        for o in todo:
+            report.add(o["po"], o["client_po"], "failed",
+                       "the Wrangler stock check was still running on this PC — nothing was sent")
+        return report.finish()
+
+    # The window must be visible for the login check even in Background mode.
+    session = tc.Session("wrangler", login_then_park, debug_port=DEBUG_PORT,
+                         mode=WRG_BROWSER_MODE, start_hidden=False)
+    try:
+        try:
+            log("[INFO] Logging in to Wrangler B2B...")
+            session.start()
+            log("[OK] Login successful!")
+        except Exception as e:
+            log(f"[ERROR] Wrangler login failed: {tc.short_err(e)}")
+            if session.driver is not None and not tc.is_browser_dead(e):
+                debug_dump(session.driver, "login_failed")
+                if tc.DEBUG:
+                    debug_hold(session.driver, f"Login failed: {tc.short_err(e)}")
+            for o in todo:
+                report.add(o["po"], o["client_po"], "failed",
+                           f"not attempted — {_REFUSED}" if _REFUSED else "could not sign in to Wrangler")
+            return report.finish(tc.EXIT_FATAL)
+
+        blocked = False
+        for o in todo:
+            if report.stop_if_app_gone(todo):
+                break
+            if _REFUSED:
+                # The site turned this run away: nothing else is sent to it.
+                report.add(o["po"], o["client_po"], "failed", f"not attempted — {_REFUSED}")
+                continue
+            # The stock check can START while orders are being placed.
+            if blocked or not _wait_for_other_wrangler_jobs():
+                blocked = True
+                report.add(o["po"], o["client_po"], "failed",
+                           "the Wrangler stock check was still running on this PC — not sent")
+                continue
+            process_order(session, o, report)
+    except KeyboardInterrupt:
+        log("[INFO] Run stopped.")
+        report.mark_unreached(todo, "the run was stopped before this order was finished")
     finally:
         log("[INFO] Closing browser...")
-        driver.quit()
+        session.quit()
         log("[INFO] Browser closed.")
 
+    return report.finish()
+
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except tsg_runlog.LedgerError as e:     # unreadable placed-orders record: place nothing
+        print("")
+        print(f"[FATAL] {e}")
+        sys.exit(1)

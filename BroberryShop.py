@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import pandas as pd
 from selenium import webdriver
@@ -14,6 +15,22 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.service import Service as ChromeService
 from webdriver_manager.chrome import ChromeDriverManager
 from selenium.webdriver.common.keys import Keys
+
+# UTF-8 console: a print() with an emoji killed standalone/redirected runs.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+except Exception:
+    pass
+
+# From tsg_common, when it is there: printing that can never fail (the app was
+# closed while this step was running — a failed print used to crash the step in
+# the middle of an order), and "only one copy of this step per workspace".
+try:
+    import tsg_common as _tc
+    _tc.setup_console()
+except Exception:                   # noqa: BLE001 — tsg_common.py missing: run as before
+    _tc = None
 
 # ─── STATE ABBREVIATION → DROPDOWN VISIBLE NAME ───────────────────────────────
 # Used to select the correct state in the shipping-state <select>.
@@ -86,8 +103,11 @@ CREDENTIALS = {
 }
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PDF_DIR = os.path.join(SCRIPT_DIR, "pdfs")   # legacy location
-CSV_DIRS = [PDF_DIR, SCRIPT_DIR]             # search both
+# The app passes the workspace as TSG_WORKSPACE_DIR; standalone runs use the
+# script's own folder (the same place in a normal install).
+WORKSPACE_DIR = os.path.abspath(os.getenv("TSG_WORKSPACE_DIR") or SCRIPT_DIR)
+PDF_DIR = os.path.join(WORKSPACE_DIR, "pdfs")
+CSV_DIRS = [PDF_DIR, WORKSPACE_DIR]          # search both
 
 LOGIN_URL = "https://shop.broberry.com/login"
 ORDER_HISTORY_URL = "https://shop.broberry.com/account/order-history"
@@ -226,20 +246,54 @@ def resolve_length_grid_dims(size1_raw, size2_raw):
 
 
 # ─── DRIVER SETUP ───────────────────────────────────────────────────────────────
+def _browser_mode() -> str:
+    m = os.getenv("TSG_BROWSER_MODE", "visible").strip().lower()
+    return m if m in ("visible", "background", "headless") else "visible"
+
+
 def init_driver():
+    """Launch Chrome.  TSG_BROWSER_MODE=headless runs with no window at all;
+    'background' parks the window off-screen; default is the visible window."""
+    mode = _browser_mode()
     opts = webdriver.ChromeOptions()
+    if mode == "headless":
+        opts.add_argument("--headless=new")
+        opts.add_argument("--window-size=1920,1200")
     # launch clean each time
     opts.add_argument("--incognito")
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--disable-save-password-bubble")
     opts.add_argument("--disable-features=AutofillKeyBoardAccessoryView,PasswordManagerOnboarding,OptimizationHints")
+    # keep a hidden / covered window running at full speed
+    opts.add_argument("--disable-backgrounding-occluded-windows")
+    opts.add_argument("--disable-renderer-backgrounding")
+    opts.add_argument("--disable-background-timer-throttling")
     opts.add_experimental_option("prefs", {
         "credentials_enable_service": False,
         "profile.password_manager_enabled": False,
+        "profile.password_manager_leak_detection": False,
     })
-    driver = webdriver.Chrome(service=ChromeService(ChromeDriverManager().install()), options=opts)
-    driver.maximize_window()
+    try:
+        driver = webdriver.Chrome(service=ChromeService(ChromeDriverManager().install()), options=opts)
+    except Exception as e:
+        # webdriver-manager needs to reach its download host; Selenium's own
+        # driver manager is a fine fallback when that fails.
+        print(f"⚠️  webdriver-manager failed ({str(e).splitlines()[0][:120]}); using Selenium's driver manager.")
+        driver = webdriver.Chrome(options=opts)
+    # (Headless runs as what it is: the browser's own identification is not
+    # altered — the shop takes a headless browser as it comes.)
+    if mode != "headless":
+        driver.maximize_window()
+        if mode == "background":
+            try:
+                driver.set_window_position(-6000, 0)
+            except Exception:
+                pass
     driver.implicitly_wait(5)
+    try:
+        driver.set_page_load_timeout(90)
+    except Exception:
+        pass
     return driver
 
 # ─── LOGIN / LOGOUT ─────────────────────────────────────────────────────────────
@@ -293,8 +347,16 @@ def _read_account_from_df(df):
     first_col = df.columns[0]
     return str(df.iloc[0][first_col]).strip().lower()
 
+UNREADABLE_CSVS = []        # (path, why) of the CSVs the last discovery could not use
+
+
 def discover_csvs_with_accounts():
+    """[(csv path, account)] for every order CSV.  A CSV that cannot be read
+    (or holds no order line) is remembered in UNREADABLE_CSVS: main() reports
+    it as a failed order — it used to be passed over with one line in the log,
+    and the order was simply missing from the batch."""
     items = []
+    del UNREADABLE_CSVS[:]
     for p in _discover_csvs():
         try:
             df = pd.read_csv(p)
@@ -302,11 +364,13 @@ def discover_csvs_with_accounts():
             items.append((p, acct))
         except Exception as e:
             print(f"⚠️  Could not read {os.path.basename(p)} ({e}). Skipping.")
+            UNREADABLE_CSVS.append((p, "its CSV cannot be read or holds no order lines — "
+                                       "run 'Extract From PDF' again"))
     return items
 
 # ─── SKIPPED ORDERS EXCEL HELPER ────────────────────────────────────────────────
 
-SKIPPED_ORDERS_PATH = os.path.join(SCRIPT_DIR, "skipped_orders.xlsx")
+SKIPPED_ORDERS_PATH = os.path.join(WORKSPACE_DIR, "skipped_orders.xlsx")
 
 def log_skipped_order(po_number, reason):
     """
@@ -513,15 +577,138 @@ def _cell_shows_sold_out(driver, context):
         return False
 
 
+class SizeGridNotLoaded(RuntimeError):
+    """The product page never showed its size grid (slow page, error page,
+    signed out).  This is an ORDER FAILURE (retried, then reported as failed)
+    — never a 'size not offered' skip: nothing about the sizes is known."""
+
+
+# How hard to try for the size grid: page loads, and seconds to wait per load.
+GRID_LOADS = 3
+GRID_WAIT_S = 15.0
+GRID_POLL_S = 0.5
+
+# One look at every <table> on the page: the cell labels (cells without an
+# input — the same cells _col_index_for_waist / try_row match on), the number
+# of sticky row-header cells (what try_grid / try_length_grid match on) and the
+# qty inputs.  One JS call: find_elements would cost the 5s implicit wait.
+_SIZE_GRID_JS = """
+    var out = {ready: document.readyState, path: location.pathname,
+               login: !!document.querySelector("input[type='password']"), tables: []};
+    var ts = document.querySelectorAll('table');
+    for (var i = 0; i < ts.length; i++) {
+        var t = ts[i], labels = [];
+        var cells = t.querySelectorAll('th, td');
+        for (var j = 0; j < cells.length && labels.length < 400; j++) {
+            var c = cells[j];
+            if (c.querySelector('input')) continue;
+            var s = (c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (s && s.length <= 12) labels.push(s);
+        }
+        out.tables.push({labels: labels,
+                         sticky: t.querySelectorAll("td[class*='sticky']").length,
+                         inputs: t.querySelectorAll("input[type='number']").length});
+    }
+    return out;
+"""
+
+
+def _size_grid_probe(driver):
+    try:
+        with _no_implicit(driver):
+            p = driver.execute_script(_SIZE_GRID_JS)
+        return p if isinstance(p, dict) else {"error": "the page could not be read"}
+    except Exception as e:
+        return {"error": _short(e)}
+
+
+def size_grid_loaded(probe, sku) -> bool:
+    """The size grid is PRESENT and LOADED when:
+      - the page finished loading (document.readyState 'complete') and is not
+        the sign-in page, and
+      - one <table> carries, as plain label cells (no input inside), at least
+        two of the style's known sizes (PRODUCT_MAP[sku]['sizes']; all of them
+        when it lists fewer than two), and
+      - for 'grid' / 'length_grid' styles that table also has a sticky
+        row-header cell (the inseam / length labels try_grid matches on).
+    Only then may a size that cannot be found be called 'not offered'."""
+    if not isinstance(probe, dict) or probe.get("error"):
+        return False
+    if probe.get("ready") != "complete" or probe.get("login"):
+        return False
+    info = PRODUCT_MAP.get(sku, {})
+    mode = info.get("mode", "auto")
+    known = {str(s) for s in (info.get("sizes") or [])}
+    need = min(2, len(known))
+    for t in probe.get("tables") or []:
+        labels = {str(x).strip() for x in (t.get("labels") or [])}
+        if need and len(known & labels) < need:
+            continue
+        if not need and not t.get("inputs"):
+            continue
+        if mode in ("grid", "length_grid") and not t.get("sticky"):
+            continue
+        return True
+    return False
+
+
+def _describe_probe(probe) -> str:
+    if not isinstance(probe, dict):
+        return "the page could not be read"
+    if probe.get("error"):
+        return probe["error"]
+    if probe.get("login"):
+        return "the shop is showing its sign-in page"
+    if probe.get("ready") != "complete":
+        return f"the page was still loading ({probe.get('ready')})"
+    return f"no size table on the page ({len(probe.get('tables') or [])} table(s), page {probe.get('path') or '?'})"
+
+
+def open_product_page(driver, sku) -> None:
+    """Load the style's product page and wait until its size grid is there
+    (size_grid_loaded).  Reloads up to GRID_LOADS times; raises
+    SizeGridNotLoaded when it never comes up."""
+    url = PRODUCT_MAP[sku]["url"]
+    polls = max(1, int(GRID_WAIT_S / GRID_POLL_S))
+    why = ""
+    for load in range(1, GRID_LOADS + 1):
+        if load > 1:
+            print(f"↻ {sku}: the size grid did not load ({why}) — reloading the product page "
+                  f"({load}/{GRID_LOADS}).")
+        try:
+            driver.get(url)
+        except Exception as e:
+            why = f"the page did not load: {_short(e)}"
+            time.sleep(2.0)
+            continue
+        for _ in range(polls):
+            probe = _size_grid_probe(driver)
+            if size_grid_loaded(probe, sku):
+                return
+            time.sleep(GRID_POLL_S)
+        why = _describe_probe(probe)
+    raise SizeGridNotLoaded(f"the size grid of {sku} did not load after {GRID_LOADS} tries ({why}) "
+                            "— nothing is known about the size; the PO was NOT skipped, re-run to retry")
+
+
 def try_add_line(driver, sku, waist, inseam, qty):
-    driver.get(PRODUCT_MAP[sku]["url"])
-    time.sleep(0.5)
+    # Raises SizeGridNotLoaded (an order failure for place_one to retry and
+    # report) when the size grid never shows: a slow page is not 'not offered'.
+    open_product_page(driver, sku)
 
     try:
         located = _locate_qty_input_and_context(driver, sku, waist, inseam)
+        if not located:
+            # The grid was there a moment ago: look once more before calling
+            # the size missing (a grid still filling in).
+            time.sleep(1.0)
+            if not size_grid_loaded(_size_grid_probe(driver), sku):
+                open_product_page(driver, sku)
+            located = _locate_qty_input_and_context(driver, sku, waist, inseam)
     except UnorderableSizeError as e:
         return ('fatal_unorderable_size', str(e))
     if not located:
+        # Only here, with the size grid demonstrably on the page: not offered.
         return ('unavailable', 'size not found on page')
 
     qty_input, context = located
@@ -672,6 +859,326 @@ def clear_cart(driver):
             time.sleep(0.8)
     print("🧹 Cart cleared (order skipped).")
 
+
+# ─── PLACEMENT GUARDS (added 2026-12-01) ──────────────────────────────────────
+# The shop keeps its cart server-side and this script used to have no memory of
+# what it had already placed.  So a run that died at order 20 could neither be
+# resumed (re-running placed orders 1-19 a second time) nor trusted (items left
+# in the cart from the failed order went into the next one).  These guards make
+# a run safe to repeat:
+#   * before placing, the shop's own Order History is searched for the PO;
+#   * every order starts from a verified-empty cart;
+#   * the review page must show this PO, this ZIP and the CSV's total quantity
+#     before Complete Checkout is clicked;
+#   * after the click the order must APPEAR in Order History — the old
+#     "confirmation not detected. Proceeding." is gone.
+
+DRY_RUN = os.getenv("TSG_DRY_RUN", "").strip().lower() not in ("", "0", "false", "no", "off")
+RESULTS_PATH = os.path.join(WORKSPACE_DIR, "shop_results.json")
+
+_submit_clicked = False     # set the instant Complete Checkout is clicked
+
+
+def _short(e) -> str:
+    if _tc is not None and hasattr(_tc, "short_err"):
+        return _tc.short_err(e)[:300]       # (says a lost internet connection in plain words)
+    s = str(e).strip()
+    first = s.splitlines()[0] if s else ""
+    if first.lower().startswith("message:"):
+        first = first[8:].strip()
+    return (first or type(e).__name__)[:300]
+
+
+def _no_implicit(driver):
+    """Context manager: turn the 5s implicit wait off for quick 'is it there?' checks."""
+    class _Ctx:
+        def __enter__(self_inner):
+            driver.implicitly_wait(0)
+
+        def __exit__(self_inner, *a):
+            driver.implicitly_wait(5)
+    return _Ctx()
+
+
+class ShopPageError(RuntimeError):
+    """Order History did not come up as Order History (the session ended, an
+    error page, a page that did not finish loading)."""
+
+
+_ORDER_HISTORY_JS = """
+    var box = document.querySelector("input[name='search']");
+    return {
+        path: location.pathname,
+        search: box ? box.value : null,
+        login: !!document.querySelector("input[type='password']"),
+        heads: [...document.querySelectorAll('table thead th')].map(function(e){
+            return (e.innerText || '').trim().toUpperCase(); }),
+        rows: [...document.querySelectorAll('table tbody tr')].map(function(r){
+            return [...r.querySelectorAll('td')].slice(0, 6).map(function(c){
+                return (c.innerText || '').trim(); }); })
+    };
+"""
+
+
+def shop_orders_for_po(driver, po) -> list:
+    """Order #s of every shop order carrying exactly this Customer PO.
+
+    Uses the account's own Order History search — the shop's record of what
+    exists, not this script's memory of what it thinks it did.
+
+    Raises ShopPageError unless the page PROVES it is Order History filtered
+    for this PO (its search box shows the PO, its table has the Customer PO
+    column).  A signed-out session lands on the sign-in page, which has no
+    order rows either: without that proof it read as "not in the shop yet" and
+    the PO was placed a second time."""
+    po = str(po).strip()
+    driver.get(f"{ORDER_HISTORY_URL}?search={po}")
+    time.sleep(0.8)
+    with _no_implicit(driver):
+        data = driver.execute_script(_ORDER_HISTORY_JS) or {}
+    heads = list(data.get("heads") or [])
+    if data.get("login"):
+        raise ShopPageError("the shop is showing its sign-in page (the session ended)")
+    if "CUSTOMER PO" not in heads:
+        raise ShopPageError(f"the shop's Order History did not load (page {data.get('path') or '?'})")
+    if str(data.get("search") or "").strip() != po:
+        raise ShopPageError("the shop's Order History is not showing the search for this PO")
+    c_po = heads.index("CUSTOMER PO")
+    c_no = heads.index("ORDER #") if "ORDER #" in heads else 0
+    return [cells[c_no] for cells in (data.get("rows") or [])
+            if len(cells) > max(c_po, c_no) and cells[c_po] == po and cells[c_no]]
+
+
+def shop_order_for_po(driver, po) -> str:
+    """Order # of the shop order carrying this Customer PO ('' if none);
+    ShopPageError when Order History could not be read."""
+    found = shop_orders_for_po(driver, po)
+    if len(found) > 1:
+        print(f"⚠️  PO {po} is in the shop {len(found)} times (orders #{', #'.join(found)}) — "
+              "one of them is a duplicate; cancel the extra one in the admin.")
+    return found[0] if found else ""
+
+
+def wait_for_shop_order(driver, po, timeout: int = 40) -> str:
+    """Poll Order History until the PO shows up; returns its order # or ''.
+    ShopPageError when the page could not be read even at the end."""
+    end = time.time() + timeout
+    while True:
+        try:
+            num, err = shop_order_for_po(driver, po), None
+        except ShopPageError as e:
+            num, err = "", e
+        if num:
+            return num
+        if time.time() >= end:
+            if err is not None:
+                raise err
+            return ""
+        time.sleep(2.0)
+
+
+def cart_row_count(driver) -> int:
+    driver.get(SUMMARY_URL)
+    time.sleep(0.8)
+    with _no_implicit(driver):
+        return len(driver.find_elements(By.CSS_SELECTOR, "table tbody tr"))
+
+
+def ensure_empty_cart(driver) -> None:
+    """Every order must start from an empty cart — leftovers from a failed
+    order would otherwise be checked out as part of the next one."""
+    n = cart_row_count(driver)
+    if n:
+        print(f"🧹 Cart has {n} leftover line(s) from an earlier attempt — clearing before this order.")
+        clear_cart(driver)
+        left = cart_row_count(driver)
+        if left:
+            raise RuntimeError(f"could not empty the cart ({left} line(s) remain)")
+
+
+def expected_total_qty(csv_path) -> int:
+    df = pd.read_csv(csv_path, dtype=str)
+    col = "qty" if "qty" in df.columns else ("Qty" if "Qty" in df.columns else None)
+    if col is None:
+        return -1
+    total = 0
+    for v in df[col]:
+        s = str(v).strip()
+        if s.isdigit():
+            total += int(s)
+    return total
+
+
+def zip5(raw) -> str:
+    """'275919260' / '27591-9260' -> '27591'.  The shop's ZIP box is a number
+    field, so only the 5-digit ZIP can go in."""
+    s = "" if raw is None else str(raw).strip()
+    if s.lower() == "nan":
+        return ""
+    if s.endswith(".0"):
+        s = s[:-2]
+    digits = "".join(c for c in s if c.isdigit())
+    if len(digits) == 9:
+        return digits[:5]
+    if len(digits) in (3, 4):
+        return digits.zfill(5)      # a leading zero lost somewhere upstream
+    return digits or s
+
+
+def verify_review_page(driver, po_number, expected_qty: int, ship_zip) -> None:
+    """Refuse to check out unless 'Review Your Order' shows THIS order."""
+    WebDriverWait(driver, 20).until(EC.url_contains("/shop/order/review"))
+    time.sleep(0.5)
+    with _no_implicit(driver):
+        data = driver.execute_script("""
+            var heads = [...document.querySelectorAll('table thead th')].map(function(e){ return (e.innerText||'').trim(); });
+            var rows = [...document.querySelectorAll('table tbody tr')].map(function(r){
+                return [...r.querySelectorAll('td')].map(function(c){ return (c.innerText||'').trim(); }); });
+            function block(label){
+                var e = [...document.querySelectorAll('div')].filter(function(x){
+                    var t = (x.innerText || '').trim();
+                    return t.indexOf(label) === 0 && t.length < 400; });
+                e.sort(function(a, b){ return a.innerText.length - b.innerText.length; });
+                return e.length ? e[0].innerText : '';
+            }
+            return {heads: heads, rows: rows, ship: block('Shipping address:'), po: block('Purchase Order:')};
+        """) or {}
+    po = str(po_number).strip()
+    po_block = " ".join((data.get("po") or "").split())
+    if po not in po_block.split():
+        raise RuntimeError(f"review page shows Purchase Order {po_block!r}, expected {po}")
+    ship = " ".join((data.get("ship") or "").split())
+    z = zip5(ship_zip)
+    if z and z not in ship:
+        raise RuntimeError(f"review page ship-to has no ZIP {z}: {ship!r}")
+    heads = data.get("heads") or []
+    rows = [r for r in (data.get("rows") or []) if r]
+    if "QTY" not in heads:
+        raise RuntimeError(f"review page has no QTY column (headers: {heads})")
+    qi = heads.index("QTY")
+    total = 0
+    for r in rows:
+        if qi < len(r) and r[qi].isdigit():
+            total += int(r[qi])
+    if expected_qty >= 0 and total != expected_qty:
+        raise RuntimeError(f"review page totals {total} unit(s) but the PO has {expected_qty} "
+                           "(a line was dropped or is missing)")
+    print(f"✓ Review page verified: PO {po}, {total} unit(s), ship-to {ship.replace('Shipping address:', '').strip()[:90]}")
+
+
+def load_results() -> dict:
+    try:
+        import json
+        with open(RESULTS_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_result(po, status, order_num="", detail="") -> None:
+    try:
+        import json
+        import datetime
+        d = load_results()
+        d[str(po)] = {"status": status, "order_num": str(order_num or ""), "detail": str(detail or "")[:300],
+                      "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        tmp = RESULTS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+        os.replace(tmp, RESULTS_PATH)
+    except Exception as e:
+        print(f"⚠️  Could not write shop_results.json: {_short(e)}")
+
+
+def debug_shot(driver, name) -> None:
+    try:
+        import datetime
+        ddir = os.path.join(WORKSPACE_DIR, "debug")
+        os.makedirs(ddir, exist_ok=True)
+        p = os.path.join(ddir, f"shop_{name}_{datetime.datetime.now():%Y%m%d_%H%M%S}.png")
+        driver.save_screenshot(p)
+        print(f"[DEBUG] Screenshot saved: {p}")
+    except Exception:
+        pass
+
+
+def place_one(driver, csv_path, account_email, po) -> tuple:
+    """Place one PO.  Returns (status, shop_order_number, detail) with status
+    'placed', 'already_placed', 'skipped', 'dry_run_ok', 'unconfirmed' or 'failed'."""
+    global _submit_clicked
+    existing = shop_order_for_po(driver, po)        # ShopPageError: main() signs in again
+    if existing:
+        print(f"↷ PO {po} is already in the shop as order #{existing} — not placing it again.")
+        return ("already_placed", existing, "")
+
+    # Second witness: this PC's own record of what it placed.  If that says
+    # the PO went in but Order History does not list it, something is off
+    # (wrong account, the order was removed) — a person decides, not a retry.
+    earlier = load_results().get(str(po)) or {}
+    if (not DRY_RUN and earlier.get("status") in ("placed", "already_placed")
+            and str(earlier.get("order_num") or "").strip()):
+        time.sleep(3.0)
+        existing = shop_order_for_po(driver, po)
+        if existing:
+            print(f"↷ PO {po} is already in the shop as order #{existing} — not placing it again.")
+            return ("already_placed", existing, "")
+        return ("held", earlier["order_num"],
+                f"this PC placed it on {earlier.get('when', '?')} as shop order #{earlier['order_num']}, but the "
+                "shop's Order History does not list it now — NOT placed again. If that order was really "
+                "cancelled, remove this PO from shop_results.json and run the step again.")
+
+    want_qty = expected_total_qty(csv_path)
+    last = ""
+    for attempt in (1, 2):
+        _submit_clicked = False
+        try:
+            ensure_empty_cart(driver)
+            status = process_csv(driver, csv_path, account_email=account_email, expected_qty=want_qty)
+            if status == "skipped":
+                return ("skipped", "", "back order / unorderable size — logged to skipped_orders.xlsx")
+            if status == "dry_run":
+                return ("dry_run_ok", "", "review page verified; checkout not clicked (dry run)")
+            num = wait_for_shop_order(driver, po, timeout=40)
+            if num:
+                return ("placed", num, "placed as an approved back order" if backorder_approved(po) else "")
+            if cart_row_count(driver) > 0:
+                raise RuntimeError("checkout did not complete — the items are still in the cart")
+            return ("unconfirmed", "", "Complete Checkout was clicked and the cart emptied, but the "
+                                       "PO is not in Order History yet")
+        except Exception as e:
+            last = _short(e)
+            print(f"✖ PO {po} attempt {attempt}/2 failed: {last}")
+            debug_shot(driver, f"po_{po}")
+            # Did it go through anyway?
+            history_read = True
+            try:
+                num = wait_for_shop_order(driver, po, timeout=25 if _submit_clicked else 0)
+            except Exception as he:
+                num, history_read = "", False
+                print(f"⚠️  Order History could not be read: {_short(he)}")
+            if num:
+                return ("placed", num, "confirmed in Order History after an error")
+            if _submit_clicked and not history_read:
+                # The click went out and the shop cannot be asked what became
+                # of it: never a second attempt on a guess.
+                return ("unconfirmed", "", "Complete Checkout was clicked and Order History could not be "
+                                           f"read afterwards ({last})")
+            if not history_read:
+                raise ShopPageError(f"Order History could not be read ({last})")
+            try:
+                rows = cart_row_count(driver)
+            except Exception:
+                rows = -1
+            if _submit_clicked and rows == 0:
+                return ("unconfirmed", "", f"checkout clicked, cart emptied, PO not in history ({last})")
+            if rows > 0:
+                try:
+                    clear_cart(driver)
+                except Exception as ce:
+                    print(f"⚠️  Could not clear the cart: {_short(ce)}")
+    return ("failed", "", last)
+
 def fill_address_and_notes(driver, po, notes, account_email=None,
                            ship_company=None, ship_attention=None,
                            ship_street=None, ship_city=None, ship_state=None, ship_zip=None):
@@ -783,7 +1290,11 @@ def fill_shipper_number(driver, shipper_number):
     except Exception as e:
         print(f"⚠️  Could not fill shipper number field: {e}")
 
-def submit_order(driver):
+def submit_order(driver) -> bool:
+    """Click Complete Checkout.  Returns True if the shop's confirmation was
+    seen.  (The caller proves the order in Order History either way — a missed
+    confirmation is no longer waved through.)"""
+    global _submit_clicked
     wait = WebDriverWait(driver, 20)
     try:
         complete_btn = wait.until(EC.element_to_be_clickable((
@@ -793,6 +1304,7 @@ def submit_order(driver):
         complete_btn = wait.until(EC.element_to_be_clickable((
             By.XPATH, "//button[contains(@class,'bg-green-600') and not(@disabled)]"
         )))
+    _submit_clicked = True
     try:
         driver.execute_script("arguments[0].click();", complete_btn)
     except Exception:
@@ -806,13 +1318,44 @@ def submit_order(driver):
             )
         )
         print("✅ Order submitted.")
+        return True
     except TimeoutException:
-        print("⚠️  Submitted click issued, but confirmation not detected. Proceeding.")
-time.sleep(1)
+        print("⚠️  Checkout clicked, but the confirmation page was not detected — checking Order History.")
+        return False
 
-def process_csv(driver, csv_path, account_email=None):
+# Back orders the customer has APPROVED (TSG answered the back-order notice).
+# Only the POs named here keep back-order lines and go to checkout; every
+# other PO with a back-order line is skipped exactly as before, so approved
+# back orders and a new batch can share one run.  A line that cannot be put
+# in the cart at all (size not offered, sold out with no restock date) still
+# skips the whole PO — nothing is ever placed short.
+BACKORDER_POS_ENV = "TSG_SHOP_BACKORDER_POS"
+
+
+def backorder_pos() -> set:
+    """Client POs listed in TSG_SHOP_BACKORDER_POS (comma / space separated;
+    'TSG 316830' and '316830' both mean 316830).  Read when it matters."""
+    import re as _re
+    raw = os.environ.get(BACKORDER_POS_ENV, "")
+    out = set()
+    for tok in _re.split(r"[,;\s]+", raw):
+        tok = tok.strip()
+        if tok and tok.upper() != "TSG":
+            out.add(tok)
+    return out
+
+
+def backorder_approved(po_number) -> bool:
+    po = str(po_number or "").strip()
+    return bool(po) and po in backorder_pos()
+
+
+def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
+    """Add the PO's lines, check out and submit.  Returns 'submitted',
+    'skipped' (back order — logged to skipped_orders.xlsx) or 'dry_run'."""
     print(f"\n=== Processing {os.path.basename(csv_path)} ===")
-    df = pd.read_csv(csv_path)
+    # dtype=str: read as numbers, a ZIP like 01234 lost its leading zero.
+    df = pd.read_csv(csv_path, dtype=str)
     
     # Handle both old and new column name formats
     column_map = {
@@ -879,9 +1422,10 @@ def process_csv(driver, csv_path, account_email=None):
             # pipeline (BroberryShop_Backorders.py) can pick the PO up.
             log_skipped_order(po_number, f"Order skipped due to back order ({reason})")
             clear_cart(driver)
-            return
+            return "skipped"
         if status == 'unavailable':
-            unavailable_lines.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty})
+            unavailable_lines.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
+                                      "why": reason or "unavailable"})
 
     still_unresolved = []
     for rec in unavailable_lines:
@@ -919,8 +1463,16 @@ def process_csv(driver, csv_path, account_email=None):
         backorders.append({"tr": tr, "sku": sku, "waist": waist, "inseam": inseam, "qty": qty})
 
     hard_blockers = []
+    approved_bo = backorder_approved(po_number)
     for bo in backorders:
         sku, waist, inseam, qty, tr = bo["sku"], bo["waist"], bo["inseam"], bo["qty"], bo["tr"]
+        if approved_bo:
+            # The customer approved this PO as a back order: the line stays in
+            # the cart exactly as ordered (no substitute).
+            print(f"[BACK_ORDER] PO {po_number}: {sku} {waist}{('x'+str(inseam)) if inseam is not None else ''} "
+                  f"x{qty} is on back order — kept, the customer approved this PO as a back order "
+                  f"({BACKORDER_POS_ENV}).")
+            continue
         if sku in PAIRABLE:
             alt = PAIRABLE[sku]
             status, _ = try_add_line(driver, alt, waist, inseam, qty)
@@ -933,9 +1485,12 @@ def process_csv(driver, csv_path, account_email=None):
                 notes.append(f"{sku} {waist}{('x'+str(inseam)) if inseam is not None else ''} subbed to {alt} due to back order.")
             else:
                 if alt_row: remove_summary_row(driver, alt_row)
-                hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty, "reason": "both CH/DK backorder"})
+                hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
+                                      "reason": "both CH/DK backorder",
+                                      "why": f"on back order, and so is the substitute {alt}"})
         else:
-            hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty, "reason": "060BR backorder"})
+            hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
+                                  "reason": "060BR backorder", "why": "on back order"})
 
     for rec in still_unresolved:
         if rec["sku"] in PAIRABLE:
@@ -945,10 +1500,20 @@ def process_csv(driver, csv_path, account_email=None):
 
     if hard_blockers:
         print("Unresolvable lines:", hard_blockers)
-        log_skipped_order(po_number, "Order skipped due to back order")
+        # Say WHICH line and WHY: "back order" used to cover a size that is out
+        # of stock, one with no restock date, and one the product does not come
+        # in at all — three different answers to the customer.
+        plain = {"size not found on page": "this size is not offered for the style (nothing to back-order)",
+                 "qty input disabled": "cannot be ordered right now (quantity box is disabled)",
+                 "sold out with no restock date (greyed price)": "sold out with no restock date"}
+        detail = "; ".join(
+            f"{b['sku']} {b['waist']}{('x' + str(b['inseam'])) if b.get('inseam') is not None else ''} "
+            f"x{b['qty']}: {plain.get(b.get('why', ''), b.get('why') or b['reason'])}"
+            for b in hard_blockers)
+        log_skipped_order(po_number, f"Order skipped (back order or unavailable size) — {detail}")
         clear_cart(driver)
         print(f"⛔ Order {po_number} skipped — back order could not be resolved.")
-        return
+        return "skipped"
 
     # Proceed to checkout flow
     # Quick data sanity notes (optional; can be removed to speed up)
@@ -964,7 +1529,7 @@ def process_csv(driver, csv_path, account_email=None):
     # whose text/classes can change).
     fill_address_and_notes(driver, po_number, notes, account_email,
                           ship_company, ship_attention,
-                          ship_street, ship_city, ship_state, ship_zip)
+                          ship_street, ship_city, ship_state, zip5(ship_zip))
 
     wait = WebDriverWait(driver, 10)
     continue_btn = wait.until(EC.element_to_be_clickable((
@@ -1000,51 +1565,178 @@ def process_csv(driver, csv_path, account_email=None):
     )))
     driver.execute_script("arguments[0].click();", review_btn)
 
+    # Last gate: the review page must show THIS order before checkout.
+    verify_review_page(driver, po_number, expected_qty, ship_zip)
+    if DRY_RUN:
+        print(f"[DRY_RUN] PO {po_number}: review page verified — checkout NOT clicked.")
+        clear_cart(driver)
+        return "dry_run"
     submit_order(driver)
+    return "submitted"
 
 # ─── MAIN (RESTART CHROME ON ACCOUNT SWITCH) ────────────────────────────────────
 def main():
-    # Clear skipped orders log from any previous run
-    if os.path.exists(SKIPPED_ORDERS_PATH):
-        os.remove(SKIPPED_ORDERS_PATH)
-        print("🗑️  Cleared skipped_orders.xlsx from previous run.")
+    resume = "--resume" in sys.argv
+    # Two copies of this step in one workspace would work the same carts (and
+    # the second would wipe the first one's skipped-orders list): checked
+    # before anything is touched.
+    if _tc is not None and not _tc.acquire_run_lock("shop", WORKSPACE_DIR):
+        print("✖ Another 'Place in Broberry Shop' run is already working in this folder. "
+              "This copy is stopping without doing anything — let the first one finish.")
+        return 1
+    # Clear skipped orders log from any previous run (kept when resuming a batch).
+    # Every PO is looked at again on each run, so the list is rebuilt in full.
+    if os.path.exists(SKIPPED_ORDERS_PATH) and not resume:
+        try:
+            os.remove(SKIPPED_ORDERS_PATH)
+            print("🗑️  Cleared skipped_orders.xlsx from previous run.")
+        except OSError as e:
+            print(f"✖ skipped_orders.xlsx cannot be reset ({_short(e)}) — is it open in Excel? "
+                  "Close it and run this step again.")
+            return 1
 
+    print(f"[MODE] shop: browser={_browser_mode()}" + (", DRY RUN (checkout is never clicked)" if DRY_RUN else ""))
+    if backorder_pos():
+        print(f"[MODE] approved back orders ({BACKORDER_POS_ENV}): " + ", ".join(sorted(backorder_pos()))
+              + " — these POs are placed even with lines on back order; every other PO is skipped as before.")
     driver = None
     current_account = None
+    outcomes = []       # (po, status, order_num, detail)
     try:
         csvs = discover_csvs_with_accounts()
-        if not csvs:
+        for bad_path, why in UNREADABLE_CSVS:
+            outcomes.append((os.path.splitext(os.path.basename(bad_path))[0], "failed", "", why))
+        if not csvs and not outcomes:
             print("No CSVs found in ./pdfs or script directory.")
-            return
+            return 0
 
         # Normalize credentials lookup
         creds_lower = {k.lower(): v for k, v in CREDENTIALS.items()}
+        total = len(csvs)
+        t_run = time.time()
+        app_gone = False
+        unreachable = 0     # sign-in pages in a row that could not even be LOADED (no internet...)
+        cut_off = ""        # set once the shop cannot be reached: no further order is started
 
-        for csv_path, acct in csvs:
+        for n, (csv_path, acct) in enumerate(csvs, 1):
+            po = os.path.splitext(os.path.basename(csv_path))[0]
+            try:
+                po = str(pd.read_csv(csv_path, dtype=str).iloc[0]["PO"]).strip() or po
+            except Exception:
+                pass
+            if cut_off:
+                outcomes.append((po, "failed", "", cut_off))
+                continue
+            # The app that started this step is gone: finish nothing further —
+            # nobody could see, stop or answer for what happens next.
+            if app_gone or (_tc is not None and _tc.console_lost()):
+                app_gone = True
+                outcomes.append((po, "failed", "", "not started — the app was closed while this step was running"))
+                continue
             acct_norm = (acct or "").strip().lower()
             if acct_norm not in creds_lower:
                 print(f"⚠️  {os.path.basename(csv_path)}: unknown or unmapped account '{acct}'. Skipping.")
+                outcomes.append((po, "failed", "", f"no shop login is configured for account '{acct}'"))
                 continue
 
-            # If switching accounts → hard reset browser
-            if current_account != acct_norm:
+            # (Re)start the browser when the account changes or the browser died
+            alive = False
+            if driver is not None:
+                try:
+                    _ = driver.current_url
+                    alive = True
+                except Exception:
+                    alive = False
+            if current_account != acct_norm or not alive:
                 if driver:
                     try:
                         driver.quit()
                     except Exception:
                         pass
-                driver = init_driver()
-
-                ok = login(driver, acct_norm, creds_lower[acct_norm])
+                    driver = None
+                # Opening the browser and the sign-in page can fail outright (no
+                # internet, the shop is down, Chrome will not start).  That used
+                # to end the whole step with a program error and no summary; it
+                # is this order's failure, reported like any other.
+                why, not_loaded = "", False
+                try:
+                    driver = init_driver()
+                    ok = login(driver, acct_norm, creds_lower[acct_norm])
+                except Exception as e:
+                    ok, why = False, _short(e)
+                    if why == "TimeoutException":       # a wait that ran out carries no words of its own
+                        why = "the sign-in page did not come up in time - the shop may be down or slow"
+                    not_loaded = bool(_tc is not None and hasattr(_tc, "net_error_code") and _tc.net_error_code(e))
+                    print(f"✖ The shop's sign-in page could not be used: {why}")
                 if not ok:
-                    print(f"✖ Skipping files for {acct_norm} due to login failure.")
+                    print(f"✖ Skipping {os.path.basename(csv_path)} — login failed for {acct_norm}.")
+                    outcomes.append((po, "failed", "", f"could not sign in to the shop as {acct_norm}"
+                                     + (f" ({why})" if why else "")))
                     current_account = None
+                    # Twice in a row the page could not even be loaded: the shop
+                    # cannot be reached from this PC right now.  Stop here instead
+                    # of opening a browser for every remaining order.
+                    unreachable = unreachable + 1 if not_loaded else 0
+                    if unreachable >= 2:
+                        cut_off = f"not attempted — the shop could not be reached ({why})"
+                        print("✖ The shop cannot be reached from this PC right now — no further order is started. "
+                              "Check the internet connection and run this step again; nothing was placed twice.")
                     continue
+                unreachable = 0
                 current_account = acct_norm
                 print(f"→ New session for account {current_account}")
 
-            print(f"→ Using account {current_account} for {os.path.basename(csv_path)}")
-            process_csv(driver, csv_path, account_email=current_account)
+            print(f"\n[{n}/{total}] PO {po} — account {current_account}")
+            t0 = time.time()
+            try:
+                try:
+                    status, num, detail = place_one(driver, csv_path, current_account, po)
+                except ShopPageError as e:
+                    # The session ended (or the shop served something else):
+                    # a fresh browser and sign-in, then this PO once more.
+                    print(f"↻ PO {po}: {_short(e)} — signing in again and trying this PO once more.")
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
+                    driver, current_account = None, None
+                    driver = init_driver()
+                    if not login(driver, acct_norm, creds_lower[acct_norm]):
+                        raise RuntimeError(f"could not sign in to the shop again as {acct_norm}") from e
+                    current_account = acct_norm
+                    status, num, detail = place_one(driver, csv_path, current_account, po)
+            except Exception as e:
+                status, num, detail = "failed", "", _short(e)
+                print(f"✖ PO {po}: {detail}")
+            outcomes.append((po, status, num, detail))
+            # 'held' keeps the earlier entry: it is the reason for the hold.
+            if not DRY_RUN and status != "held":
+                save_result(po, status, num, detail)
+            print(f"[SHOP_RESULT] po={po} status={status} order={num or '-'} "
+                  f"({time.time() - t0:.0f}s){' — ' + detail if detail else ''}")
+
+        # ── Summary ──────────────────────────────────────────────────────────
+        counts = {}
+        for _, st, _, _ in outcomes:
+            counts[st] = counts.get(st, 0) + 1
+        print("")
+        print("=" * 64)
+        print(f"*** BROBERRY SHOP SUMMARY — {len(outcomes)} order(s), {(time.time() - t_run) / 60:.1f} min ***")
+        for st, label in (("placed", "placed"), ("already_placed", "already in the shop"),
+                          ("dry_run_ok", "dry run ok (not submitted)"),
+                          ("skipped", "skipped (back order)"), ("unconfirmed", "NEEDS CHECK"),
+                          ("held", "HELD (needs your decision)"), ("failed", "FAILED")):
+            if counts.get(st):
+                print(f"  {label:<28} {counts[st]}")
+        bad = [o for o in outcomes if o[1] in ("failed", "unconfirmed", "held")]
+        if bad:
+            print("")
+            print("  Orders that still need attention:")
+            for po, st, _, detail in bad:
+                print(f"    - PO {po}: {st} — {detail}")
+            print("  Re-run this step to retry them: orders already in the shop are skipped.")
+        print("=" * 64)
+        return 3 if bad else 0
 
     finally:
         if driver:
@@ -1054,4 +1746,4 @@ def main():
                 pass
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

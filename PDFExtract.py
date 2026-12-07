@@ -18,9 +18,18 @@ import os
 import re
 import sys
 import csv
+import time
 from pathlib import Path
 
 import pdfplumber
+
+# UTF-8 console: the banner print below killed standalone/redirected runs on a
+# cp1252 console (the app sets PYTHONUTF8, a double-click or a .bat did not).
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 # Map "Our Contact:" -> email
 CONTACT_EMAILS = {
@@ -641,10 +650,26 @@ def extract_order_total(lines):
     return None
 
 
-def process_file(pdf_path: Path, out_dir: Path) -> bool:
-    print(f"Processing {pdf_path.name}...")
+CSV_HEADERS = [
+    "email", "PO", "shipTo", "productId", "size1", "size2", "qty",
+    "unitCost", "lineCost", "orderCost",
+    "shipToCompany", "shipToAttention", "shipToStreet", "shipToCity", "shipToState", "shipToZip"
+]
+
+EXIT_OK, EXIT_FATAL, EXIT_INCOMPLETE = 0, 1, 3
+
+
+class ExtractProblem(Exception):
+    """This PDF does not become an order; the message says why."""
+
+
+def build_order(pdf_path: Path):
+    """Read one PO PDF.  Returns (po, rows) — rows are the CSV's data rows, one
+    per order line — or raises ExtractProblem when no order can be made of it."""
     lines = read_lines(pdf_path)
     po = extract_po(lines, pdf_path.name)
+    if not po:
+        raise ExtractProblem("no PO number was found in the PDF or in its file name")
     email = extract_contact_email(lines)
 
     ship_to_lines = extract_ship_to_lines(pdf_path, lines)
@@ -669,63 +694,188 @@ def process_file(pdf_path: Path, out_dir: Path) -> bool:
 
     items = extract_products(lines)
     if not items:
-        print(f"  No items in {pdf_path.name}")
-        return False
+        raise ExtractProblem("no order lines could be read from it")
 
     order_total = extract_order_total(lines)
     order_cost = order_total if order_total is not None else sum(i["lineCost"] for i in items)
 
+    rows = []
+    for it in items:
+        rows.append(["" if v is None else str(v) for v in (
+            email,
+            po,
+            ship_to_csv,  # <-- Column C now always ends with the FedEx Ground line
+            it["productId"],
+            it["size1"],
+            it["size2"],
+            it["qty"],
+            f"{it['unitCost']:.2f}",
+            f"{it['lineCost']:.2f}",
+            f"{order_cost:.2f}",
+            filter_address_chars(ship_parts["shipToCompany"]),
+            filter_address_chars(ship_parts["shipToAttention"]),
+            filter_address_chars(ship_parts["shipToStreet"]),
+            filter_address_chars(ship_parts["shipToCity"]),
+            filter_address_chars(ship_parts["shipToState"]),
+            filter_address_chars(ship_parts["shipToZip"]),
+        )])
+    return po, rows
+
+
+def write_csv_whole(out_csv: Path, rows) -> None:
+    """Write the CSV as a whole file or not at all.
+
+    The CSV used to be written line by line into its final name.  A run that
+    was stopped at that moment (Kill, a crash, the PC going down) left a CSV
+    with the header and only SOME of the order's lines — a perfectly readable
+    file, which the shop step would have placed as a short order."""
+    tmp = out_csv.with_name(f"{out_csv.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(CSV_HEADERS)
+            w.writerows(rows)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, out_csv)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _sweep_leftovers(out_dir: Path) -> None:
+    """Part-written CSVs of a run that was stopped (they are never read: the
+    other steps only look at *.csv)."""
+    for p in out_dir.glob("*.csv.*.tmp"):
+        try:
+            if time.time() - p.stat().st_mtime > 120:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def extract_one(pdf_path: Path, out_dir: Path, seen: dict = None) -> tuple:
+    """One PDF -> one CSV.  Returns (status, po, detail):
+
+        'written'    <po>.csv was written
+        'same'       the same order as a PDF read earlier in this run (nothing to do)
+        'problem'    no CSV was written for this PDF — detail says why
+
+    seen: {po: (pdf name, rows)} of this run, so that two PDFs carrying the same
+    PO number cannot silently overwrite each other's CSV."""
+    seen = seen if seen is not None else {}
+    print(f"Processing {pdf_path.name}...")
+    try:
+        po, rows = build_order(pdf_path)
+    except ExtractProblem as e:
+        print(f"  ✖ {pdf_path.name}: {e}")
+        return "problem", "", str(e)
+    except Exception as e:      # noqa: BLE001 — one unreadable PDF must not stop the others
+        why = f"it could not be read ({type(e).__name__}: {str(e).splitlines()[0][:120] if str(e) else 'no details'})"
+        print(f"  ✖ {pdf_path.name}: {why}")
+        return "problem", "", why
+
+    if po in seen:
+        first_pdf, first_rows = seen[po]
+        if first_rows == rows:
+            print(f"  = Same order as {first_pdf} (PO {po}) — it stays ONE order.")
+            return "same", po, f"the same order as {first_pdf}"
+        why = (f"PO {po} is also in {first_pdf}, with different contents — {first_pdf} was used and this "
+               "file was NOT. Remove the PDF that is not the order, then run this step again")
+        print(f"  ✖ {pdf_path.name}: {why}")
+        return "problem", po, why
+
     out_csv = out_dir / f"{po}.csv"
-    headers = [
-        "email", "PO", "shipTo", "productId", "size1", "size2", "qty",
-        "unitCost", "lineCost", "orderCost",
-        "shipToCompany", "shipToAttention", "shipToStreet", "shipToCity", "shipToState", "shipToZip"
-    ]
-
-    with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(headers)
-        for it in items:
-            w.writerow([
-                email,
-                po,
-                ship_to_csv,  # <-- Column C now always ends with the FedEx Ground line
-                it["productId"],
-                it["size1"],
-                it["size2"],
-                it["qty"],
-                f"{it['unitCost']:.2f}",
-                f"{it['lineCost']:.2f}",
-                f"{order_cost:.2f}",
-                filter_address_chars(ship_parts["shipToCompany"]),
-                filter_address_chars(ship_parts["shipToAttention"]),
-                filter_address_chars(ship_parts["shipToStreet"]),
-                filter_address_chars(ship_parts["shipToCity"]),
-                filter_address_chars(ship_parts["shipToState"]),
-                filter_address_chars(ship_parts["shipToZip"]),
-            ])
-
+    try:
+        write_csv_whole(out_csv, rows)
+    except PermissionError:
+        why = f"{out_csv.name} is open in another program (Excel?) — close it and run this step again"
+        print(f"  ✖ {pdf_path.name}: {why}")
+        return "problem", po, why
+    except OSError as e:
+        why = f"{out_csv.name} could not be written ({e})"
+        print(f"  ✖ {pdf_path.name}: {why}")
+        return "problem", po, why
+    seen[po] = (pdf_path.name, rows)
     print(f"  Wrote {out_csv}")
-    return True
+    return "written", po, ""
+
+
+def process_file(pdf_path: Path, out_dir: Path) -> bool:
+    """One PDF -> its CSV.  True when the CSV was written."""
+    return extract_one(Path(pdf_path), Path(out_dir))[0] == "written"
 
 
 def process_path(target: str) -> bool:
+    """True when at least one CSV was written (kept for callers of the old API)."""
+    return run(target)[0] > 0
+
+
+def run(target: str) -> tuple:
+    """Extract every PDF of a folder (or one PDF).  Returns
+    (CSVs written, [(pdf name, why), ...] of the PDFs that did NOT become an order)."""
     in_path = Path(target)
     out_dir = in_path if in_path.is_dir() else in_path.parent
-
     if in_path.is_dir():
-        any_ok = False
-        for pdf in sorted(in_path.glob("*.pdf")):
-            any_ok |= process_file(pdf, out_dir)
-        return any_ok
+        pdfs = sorted(p for p in in_path.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
+    elif in_path.is_file():
+        pdfs = [in_path]
     else:
-        return process_file(in_path, out_dir)
+        raise FileNotFoundError(f"PDF folder not found: {in_path}")
+    _sweep_leftovers(out_dir)
+
+    seen, problems, written = {}, [], 0
+    for pdf in pdfs:
+        status, _po, detail = extract_one(pdf, out_dir, seen)
+        if status == "written":
+            written += 1
+        elif status == "problem":
+            problems.append((pdf.name, detail))
+
+    print("")
+    if not pdfs:
+        print(f"No PDF files in {in_path} — nothing to extract.")
+    else:
+        print(f"Extracted {written} order(s) from {len(pdfs)} PDF(s).")
+    if in_path.is_dir():
+        # A CSV without a PDF is still an order for the steps that follow.
+        strays = sorted(p.name for p in out_dir.glob("*.csv") if p.stem not in seen)
+        if strays and pdfs:
+            print(f"[WARN] {len(strays)} CSV file(s) in the PDF folder do not come from a PDF that is in it now: "
+                  f"{', '.join(strays[:12])}{' …' if len(strays) > 12 else ''}")
+            print("       The next steps treat every CSV as an order. Move them out of the folder if they are "
+                  "not part of this batch.")
+    if problems:
+        print("")
+        print("=" * 64)
+        print(f"⚠️  {len(problems)} PDF(s) did NOT become an order:")
+        for name, why in problems:
+            print(f"    - PDF {name}: {why}")
+        print("They are not part of the batch until this step reads them. Fix or remove them and run")
+        print("this step again (the PDFs that were read are simply read again).")
+        print("=" * 64)
+    return written, problems
 
 
-if __name__ == "__main__":
+def main(argv=None) -> int:
     # Usage:
     #   python PDFExtract.py <pdf_file_or_folder>
     # If no argument is given, it defaults to a sibling "pdfs" folder.
-    target = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "pdfs")
+    argv = sys.argv[1:] if argv is None else argv
+    target = argv[0] if argv else os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdfs")
     print("▶︎ Running PDFExtract.py…")
-    process_path(target)
+    try:
+        _written, problems = run(target)
+    except FileNotFoundError as e:
+        print(f"✖ {e}")
+        return EXIT_FATAL
+    return EXIT_INCOMPLETE if problems else EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

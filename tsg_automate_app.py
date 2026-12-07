@@ -11,7 +11,8 @@
 #   - Next Wrangler Order ↩︎   → Sends Enter to PMtoWRG stdin
 #   - Run All Steps ▶          → Extract → Broberry → Download XML → Place in PM → Wrangler
 #   - Run to PM (Manual) ▶     → Extract → Broberry → Download XML → (Prompt PMs) → Add_PM_Nums.py
-#   - Clear PDF Folder         → Deletes *.pdf/*.csv in profile's pdfs folder
+#   - Clear PDF Folder         → MOVES *.pdf/*.csv from the pdfs folder into <workspace>\archive
+#                                (nothing is deleted)
 #   - Open PDFs Folder, Open Processed Orders.xlsx, Kill Current Task ⛔
 #
 # Drag/drop: drop PDFs anywhere on the app to copy them to the profile's:
@@ -22,11 +23,19 @@ import os
 import sys
 import shutil
 import time
+import queue
 import threading
 import subprocess
 import json
 import re
 from dataclasses import dataclass
+
+try:
+    import tsg_runlog as _runlog        # placement ledger + archive helpers (no Qt)
+    _RUNLOG_ERROR = ""
+except Exception as _e:                 # the app must still open without it
+    _runlog = None
+    _RUNLOG_ERROR = f"{type(_e).__name__}: {_e}"
 
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt, Signal, QDir
@@ -330,6 +339,15 @@ PYTHON_EXE = sys.executable
 #   GitHub:        "https://raw.githubusercontent.com/ORG/REPO/main/update_manifest.json"
 #   Network share: r"\\server\share\TSG_Automate\update_manifest.json"
 MANIFEST_URL = "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/update_manifest.json"
+# Present in the app folder while it holds script versions newer than the
+# published ones; Update App asks before overwriting them.  Delete the file
+# once those versions have been pushed (see generate_manifest.py).
+UNPUBLISHED_MARKER = "UNPUBLISHED_CHANGES.txt"
+
+# Written by tsg_common (same name there) when a script outlives the app; the
+# app mentions it at start-up for this many days.
+LOST_OUTPUT_NAME = "output_after_app_closed.log"
+LOST_OUTPUT_MENTION_DAYS = 7
 
 try:
     import app_updater as _app_updater
@@ -361,7 +379,9 @@ DEFAULT_PROFILES = {
         "propper_email": "",
         "propper_password": "",
         "workspace_dir": APP_DIR,
-        "download_dir": ""
+        "download_dir": "",
+        "browser_mode": "visible",
+        "auto_submit": False
     }
 }
 
@@ -383,6 +403,8 @@ def load_profiles():
                     v.setdefault("ariat_password", "")
                     v.setdefault("propper_email", "")
                     v.setdefault("propper_password", "")
+                    v.setdefault("browser_mode", "visible")
+                    v.setdefault("auto_submit", False)
                 return data
     except Exception:
         pass
@@ -401,99 +423,240 @@ try:
 except Exception:  # pragma: no cover
     win32com = None  # type: ignore
 
-def ensure_processed_orders_closed_path(xlsx_path: str, log_fn):
-    """If the given Processed_orders.xlsx path is open in Excel, close it
-    WITHOUT saving.
-
-    Background: earlier versions of this function called ``wb.Save()`` before
-    closing, intending to preserve any unsaved Excel edits.  That silently
-    destroyed data in a very specific (and very common) scenario: a script
-    subprocess appends rows to Processed_orders.xlsx on disk while the user
-    still has the file open in Excel with its pre-subprocess view cached.
-    ``wb.Save()`` then writes Excel's stale in-memory view back to disk,
-    overwriting the rows the subprocess just wrote.  The whole reason this
-    function runs is that we're about to launch a subprocess that will
-    modify the same file — so Excel's view is about to be out of sync no
-    matter what.  Preferring on-disk data is the safer default.
-
-    Any unsaved edits the user had in Excel will be lost here.  We log
-    prominently so it's never a silent discard.
-    """
-    if not xlsx_path or not os.path.isfile(xlsx_path):
-        return
+def _excel_copy_of(xlsx_path: str, log_fn):
+    """(Excel application, workbook) when this file is open in a running
+    Excel, else None."""
     if 'win32com' not in globals() or win32com is None:
         log_fn("[INFO] pywin32 not installed → skipping Excel auto-close. (pip install pywin32)")
-        return
+        return None
     try:
         try:
             xl = win32com.client.GetActiveObject('Excel.Application')
         except Exception:
-            return
+            return None
         for wb in list(xl.Workbooks):
             try:
                 full = os.path.abspath(wb.FullName)
             except Exception:
                 continue
             if os.path.abspath(xlsx_path).lower() == full.lower():
-                try:
-                    wb.Close(SaveChanges=False)
-                    log_fn(
-                        "[WARN] Processed_orders.xlsx was open in Excel — "
-                        "closed WITHOUT saving Excel's view so on-disk rows "
-                        "from the previous step are preserved.  If you had "
-                        "unsaved manual edits in that workbook, they were "
-                        "discarded; close Excel before running steps to "
-                        "avoid this."
-                    )
-                    try:
-                        if xl.Workbooks.Count == 0:
-                            xl.Quit()
-                            log_fn("✅ Closed Excel application.")
-                    except Exception:
-                        pass
-                except Exception as e:
-                    log_fn(f"[WARN] Could not close Processed_orders.xlsx: {e}")
-                break
+                return xl, wb
     except Exception as e:
         log_fn(f"[WARN] Excel auto-close failed: {e}")
+    return None
+
+
+def ensure_processed_orders_closed_path(xlsx_path: str, log_fn, ask=None) -> bool:
+    """If Processed_orders.xlsx is open in Excel, close it there so the step
+    that is about to start can write to the file.  True = the file is free
+    (or was not open at all); False = it was LEFT OPEN and the step must not
+    start.
+
+    The app never saves Excel's copy itself: an earlier version did, and
+    Excel's view — older than what a script had meanwhile written to the file
+    — replaced the script's rows.
+
+    It no longer throws unsaved typing away without a word either (a PM
+    number typed into column G and not saved yet was simply gone).  A copy
+    with nothing unsaved is closed.  One WITH unsaved changes is closed only
+    when ask() answers 'discard'; otherwise it stays open, and the person
+    saves it in Excel and clicks again."""
+    if not xlsx_path or not os.path.isfile(xlsx_path):
+        return True
+    found = _excel_copy_of(xlsx_path, log_fn)
+    if not found:
+        return True
+    xl, wb = found
+    try:
+        unsaved = not bool(wb.Saved)
+    except Exception:
+        unsaved = True              # cannot tell: treat it as holding something
+    if unsaved:
+        answer = ""
+        if callable(ask):
+            try:
+                answer = ask()
+            except Exception as e:  # noqa: BLE001 — a failed question is a "no"
+                log_fn(f"[WARN] Could not ask about the unsaved Excel changes: {e}")
+        if answer != "discard":
+            log_fn("[WARN] Processed_orders.xlsx is open in Excel with changes that are NOT saved — it was "
+                   "left exactly as it is and nothing was started.")
+            log_fn("       Save it in Excel (Ctrl+S), then click the button again.")
+            return False
+    try:
+        wb.Close(SaveChanges=False)
+    except Exception as e:
+        log_fn(f"[WARN] Could not close Processed_orders.xlsx in Excel: {e}")
+        return True                 # the step itself reports a sheet it cannot write
+    if unsaved:
+        log_fn("[WARN] Processed_orders.xlsx was closed in Excel WITHOUT saving, as chosen — what was typed "
+               "there since its last save is gone.")
+    else:
+        log_fn("[INFO] Processed_orders.xlsx was open in Excel (nothing unsaved) — closed it so this step "
+               "can write to it.")
+    try:
+        if xl.Workbooks.Count == 0:
+            xl.Quit()
+            log_fn("✅ Closed Excel application.")
+    except Exception:
+        pass
+    return True
 
 # Purge helper for PDFs/CSVs
-def purge_pdfs_and_csvs(target_dir: str, log_fn):
-    removed = 0
-    if not target_dir:
-        return
-    # Safety: only purge inside a folder literally named "pdfs"
-    if os.path.basename(os.path.normpath(target_dir)).lower() != "pdfs":
-        log_fn(f"[WARN] Refusing to purge non-pdfs folder: {target_dir}")
+def archive_all_pdfs(workspace_dir: str, log_fn):
+    """'Clear PDF Folder': move every PDF/CSV out of pdfs/ into the archive.
+
+    Nothing is deleted — the files sit in <workspace>\\archive\\<date>_manual_clear
+    and can be dragged back if they turn out to be needed after all."""
+    if _runlog is None:
+        log_fn("[WARN] tsg_runlog.py is missing — cannot archive. Nothing was removed.")
         return
     try:
-        for name in os.listdir(target_dir):
-            if name.lower().endswith(('.pdf', '.csv')):
-                p = os.path.join(target_dir, name)
-                try:
-                    os.remove(p)
-                    removed += 1
-                except Exception as e:
-                    log_fn(f"[WARN] Could not delete {p}: {e}")
-        if removed:
-            log_fn(f"🧹 Purged {removed} file(s) from {target_dir}.")
-    except FileNotFoundError:
-        pass
+        res = _runlog.archive_all_pdfs(workspace_dir, log_fn)
+    except Exception as e:
+        log_fn(f"[WARN] Could not archive the PDF folder: {e}. Nothing was removed.")
+        return
+    if res["archived_files"]:
+        log_fn(f"🗄 Moved {res['archived_files']} file(s) out of the PDF folder into: "
+               f"{native_path(res['archive_dir'])}")
+        log_fn("   (Nothing was deleted — drag files back from there if you need them.)")
+    else:
+        log_fn("[INFO] PDF folder is already empty.")
 
 # Clear Processed_orders.xlsx by copying the blank Example.xlsx template over it
-def clear_processed_orders(workspace_dir: str, log_fn):
+def _plain_workbook_backup(workspace_dir: str, log_fn) -> str:
+    """Backup of last resort (tsg_runlog.py unavailable): a dated copy next to
+    the workbook.  Returns its path, '' when the copy could not be made."""
+    src = os.path.join(workspace_dir, "Processed_orders.xlsx")
+    dest = os.path.join(workspace_dir, f"Processed_orders.backup_{time.strftime('%Y-%m-%d_%H%M%S')}.xlsx")
+    try:
+        shutil.copy2(src, dest)
+        return dest
+    except Exception as e:
+        log_fn(f"[WARN] Could not back up Processed_orders.xlsx: {e}")
+        return ""
+
+
+def clear_processed_orders(workspace_dir: str, log_fn) -> bool:
+    """Reset Processed_orders.xlsx from the blank Example.xlsx template — after
+    copying the current workbook into the archive, so a reset can be undone.
+
+    Returns True when the workbook is now the blank template.  It is NOT reset
+    (False) when it holds orders and no backup copy could be made: the sheet is
+    the only place the PM numbers and vendor order numbers of a batch live."""
     template = os.path.join(workspace_dir, "Example.xlsx")
     target = os.path.join(workspace_dir, "Processed_orders.xlsx")
     if not os.path.isfile(template):
-        log_fn("[WARN] Example.xlsx template not found — cannot clear Processed_orders.xlsx")
-        return
+        log_fn("[ERROR] Example.xlsx template not found — cannot start a fresh Processed_orders.xlsx.")
+        return False
+    if os.path.isfile(target):
+        rows = _runlog.workbook_order_rows(workspace_dir) if _runlog is not None else -1
+        if rows != 0:               # has orders, or cannot be read: back it up first
+            snap = (_runlog.snapshot_workbook(workspace_dir, log_fn) if _runlog is not None
+                    else _plain_workbook_backup(workspace_dir, log_fn))
+            if not snap:
+                log_fn("[ERROR] The current Processed_orders.xlsx could not be backed up, so it was NOT reset. "
+                       "Close it in Excel (and check the archive folder is writable), then try again.")
+                return False
+            log_fn(f"🗄 Previous Processed_orders.xlsx backed up to: {native_path(snap)}")
+    tmp = f"{target}.{os.getpid()}.reset.tmp"
     try:
-        shutil.copy2(template, target)
+        if os.path.isfile(target):
+            with open(target, "r+b"):       # open in Excel: say so before anything is touched
+                pass
+        # Copy next to the target, then swap it in whole — a reset that is
+        # interrupted leaves the old workbook, never half a file.
+        shutil.copy2(template, tmp)
+        os.replace(tmp, target)
         log_fn("🧹 Cleared Processed_orders.xlsx (reset from template).")
     except Exception as e:
-        log_fn(f"[WARN] Could not clear Processed_orders.xlsx: {e}")
+        log_fn(f"[ERROR] Could not reset Processed_orders.xlsx ({e}) — is it open in Excel?")
+        return False
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+    # The "last good copy" kept next to the sheet belonged to the batch that
+    # was just archived: it must not be offered as this new batch's backup.
+    try:
+        stale = target + ".bak"
+        if os.path.exists(stale):
+            os.remove(stale)
+    except OSError:
+        pass
+    return True
+
+
+def start_new_batch_sheet(workspace_dir: str, log_fn) -> bool:
+    """Get Processed_orders.xlsx ready for a new batch.  True = go ahead.
+
+    Normally the sheet is reset to the blank template (clear_processed_orders).
+    It is NOT reset while it holds orders the new batch reads again — their
+    files are still in the PDF folder — that already have a PM number or a
+    vendor order number: an order that was held over (waiting for the customer,
+    a size the vendor does not offer), or a batch that stopped half-way.
+    'Download XML' rebuilds the sheet and puts those values back on their rows.
+
+    Resetting first threw them away: the PM number had to be typed again from
+    memory — and it is the name an order is recorded under.  A slip there is
+    how an order goes out under another order's number, or twice.
+
+    First of all the files of orders that are FINISHED are filed away (the
+    step the vendor run ends with).  They stay behind when that run never
+    reached its end — or was made with the old app — and every one of them
+    would be read into the new batch again."""
+    if _runlog is not None and hasattr(_runlog, "archive_completed_orders"):
+        try:
+            res = _runlog.archive_completed_orders(workspace_dir, log_fn)
+            if res["archived_orders"]:
+                log_fn(f"🗄 {res['archived_orders']} finished order(s) of the last batch: {res['archived_files']} "
+                       f"PDF/CSV file(s) moved to {native_path(res['archive_dir'])}")
+        except Exception as e:
+            log_fn(f"[WARN] The finished orders' PDFs/CSVs could not be filed away ({e}). They stay in the PDF "
+                   "folder and are read again with this batch; orders that are placed are not placed again.")
+    keep = []
+    if _runlog is not None and hasattr(_runlog, "orders_to_keep"):
+        try:
+            keep = _runlog.orders_to_keep(workspace_dir)
+        except Exception:
+            keep = []       # a sheet that cannot be read: the reset backs it up first, or refuses
+    if not keep:
+        return clear_processed_orders(workspace_dir, log_fn)
+    snap = _runlog.snapshot_workbook(workspace_dir, log_fn)
+    if not snap:
+        log_fn("[ERROR] The current Processed_orders.xlsx could not be backed up, so the new batch was NOT "
+               "started. Close it in Excel (and check the archive folder is writable), then try again.")
+        return False
+    log_fn(f"🗄 Current Processed_orders.xlsx backed up to: {native_path(snap)}")
+    names = ", ".join((r["po"] or r["client_po"]) for r in keep[:8]) + (" …" if len(keep) > 8 else "")
+    log_fn(f"📌 {len(keep)} order(s) of the current sheet are still in the PDF folder — they stay in the new "
+           f"sheet with their PM number / vendor order number: {names}")
+    return True
 
 # --- General helpers ----------------------------------------------------------
+_ES_CONTINUOUS, _ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+
+
+def keep_pc_awake(on: bool) -> bool:
+    """Ask Windows not to go to sleep (on) / let it sleep again (off).
+
+    A PC that falls asleep in the middle of a run freezes the browser
+    mid-order; it wakes up signed out, and that order has to be checked by
+    hand.  The screen may still switch off — only sleep is held back.  The
+    request belongs to the app: it ends when the app ends, however it ends.
+    True when Windows took the request."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        flags = _ES_CONTINUOUS | (_ES_SYSTEM_REQUIRED if on else 0)
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))
+    except Exception:
+        return False
+
+
 def file_signature(path: str):
     try:
         st = os.stat(path)
@@ -516,17 +679,45 @@ def native_path(p: str) -> str:
 
 # --- PM number entry dialog ---------------------------------------------------
 class PMNumberEntryDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None):
+    """One PM number per order, typed in the order of the sheet.
+
+    client_pos — the sheet's client POs, top to bottom.  With them the dialog
+    shows which order every number lands on, refuses a number that was already
+    entered, and will not finish with too few or too many.  (2026-12-01: one
+    number typed twice shifted ten rows by one, unnoticed, and six vendor
+    orders went out under the previous order's PM number.)
+
+    known — the PM number each of those rows ALREADY has in the sheet ('' for
+    none), same order as client_pos.  It is put into the box when its row
+    comes up, so a number that is already right is kept with Enter instead of
+    being typed again from memory — an order held over from the last batch
+    keeps the number it is recorded under.  Typing over it changes it, and the
+    dialog says so."""
+
+    def __init__(self, parent=None, client_pos=None, known=None):
         super().__init__(parent)
+        self.client_pos = [str(p) for p in (client_pos or [])]
+        self.known = [str(k or "").strip() for k in (known or [])][:len(self.client_pos)]
+        self.known += [""] * (len(self.client_pos) - len(self.known))
+        self._numbers: list[str] = []
+        self._typed: list[bool] = []    # per entered number: False = kept exactly as the sheet has it
+        self._offered = ""              # what the dialog itself put into the box
         self.setWindowTitle("Enter PM Numbers")
-        self.resize(520, 380)
+        self.resize(560, 460)
         v = QtWidgets.QVBoxLayout(self)
         v.setSpacing(8)
         v.setContentsMargins(14, 14, 14, 14)
 
-        lbl = QtWidgets.QLabel("Type a PM number and press Enter or Save:")
+        lbl = QtWidgets.QLabel(
+            "Type the PM number of each order — in the order of the sheet — and press Enter or Save:"
+            if self.client_pos else "Type a PM number and press Enter or Save:")
+        lbl.setWordWrap(True)
         lbl.setStyleSheet("color: #7f849c; font-size: 9pt;")
         v.addWidget(lbl)
+
+        self.next_label = QtWidgets.QLabel("")
+        self.next_label.setStyleSheet("color: #89b4fa; font-size: 10pt; font-weight: 600;")
+        v.addWidget(self.next_label)
 
         input_row = QtWidgets.QHBoxLayout()
         self.input = QtWidgets.QLineEdit()
@@ -535,20 +726,31 @@ class PMNumberEntryDialog(QtWidgets.QDialog):
         self.btn_save = QtWidgets.QPushButton("Save")
         self.btn_save.setFixedHeight(32)
         self.btn_save.setProperty("btnstyle", "step")
+        self.btn_save.setAutoDefault(False)
         input_row.addWidget(self.input, 1)
         input_row.addWidget(self.btn_save)
         v.addLayout(input_row)
+
+        self.note = QtWidgets.QLabel("")
+        self.note.setWordWrap(True)
+        self.note.setStyleSheet("color: #f9e2af;")
+        v.addWidget(self.note)
 
         self.list = QtWidgets.QListWidget()
         v.addWidget(self.list, 1)
 
         btns = QtWidgets.QHBoxLayout()
         self.btn_clear = QtWidgets.QPushButton("Clear All")
+        self.btn_undo = QtWidgets.QPushButton("Remove Last")
         self.btn_done = QtWidgets.QPushButton("Done ✓")
         self.btn_cancel = QtWidgets.QPushButton("Cancel")
         self.btn_done.setProperty("btnstyle", "go")
         self.btn_clear.setProperty("btnstyle", "util")
+        self.btn_undo.setProperty("btnstyle", "util")
+        for b in (self.btn_clear, self.btn_undo, self.btn_done, self.btn_cancel):
+            b.setAutoDefault(False)     # Enter belongs to the number box, never to a button
         btns.addWidget(self.btn_clear)
+        btns.addWidget(self.btn_undo)
         btns.addStretch(1)
         btns.addWidget(self.btn_cancel)
         btns.addWidget(self.btn_done)
@@ -556,23 +758,252 @@ class PMNumberEntryDialog(QtWidgets.QDialog):
 
         self.btn_save.clicked.connect(self.add_current)
         self.btn_clear.clicked.connect(self.clear_all)
-        self.btn_done.clicked.connect(self.accept)
+        self.btn_undo.clicked.connect(self.remove_last)
+        self.btn_done.clicked.connect(self.finish)
         self.btn_cancel.clicked.connect(self.reject)
         self.input.returnPressed.connect(self.add_current)
+        self._refresh()
+
+    # -- what the next number belongs to ---------------------------------------
+    def _known_for(self, i: int) -> str:
+        """The PM number the sheet already has for row i ('' for none)."""
+        return self.known[i] if 0 <= i < len(self.known) else ""
+
+    def _offer_for(self, i: int) -> str:
+        """What to put into the box for row i: the number the sheet already has
+        — unless that very number was just entered for another order (the list
+        is being corrected; offering it again would only be refused)."""
+        have = self._known_for(i)
+        if have and any(n.strip().upper() == have.upper() for n in self._numbers):
+            return ""
+        return have
+
+    def _refresh(self):
+        n, total = len(self._numbers), len(self.client_pos)
+        offer = self._offer_for(n) if n < total else ""
+        if not total:
+            self.next_label.setText(f"{n} number(s) entered" if n else "")
+        elif n < total:
+            self.next_label.setText(
+                f"Next: order {n + 1} of {total} — client PO {self.client_pos[n]}"
+                + (f"   (the sheet already has {offer} — press Enter to keep it)" if offer else ""))
+        else:
+            self.next_label.setText(f"All {total} orders have a number — click Done.")
+        # Offer the number the sheet already has — never over something that was typed.
+        if self.input.text().strip() in ("", self._offered):
+            self._offered = offer
+            self.input.setText(offer)
+            if offer:
+                self.input.selectAll()
+
+    def problem_with(self, text: str) -> str:
+        """Why this number cannot be added ('' when it can)."""
+        key = text.strip().upper()
+        for i, have in enumerate(self._numbers):
+            if have.strip().upper() == key:
+                where = f" for client PO {self.client_pos[i]}" if i < len(self.client_pos) else ""
+                return (f"{text} is already entered on line {i + 1}{where}. Every order has its own "
+                        "PM number — check which order this one really belongs to.")
+        if self.client_pos and len(self._numbers) >= len(self.client_pos):
+            return (f"All {len(self.client_pos)} orders in the sheet already have a number. "
+                    "Use 'Remove Last' if one of them is wrong.")
+        return ""
+
+    def soft_warning(self, text: str) -> str:
+        """Something worth a second look that does not stop the entry."""
+        i = len(self._numbers)
+        have = self._known_for(i)
+        if have and text.strip().upper() == have.upper():
+            return ""                   # kept as the sheet has it: nothing was typed
+        notes = []
+        if have:
+            where = f" for client PO {self.client_pos[i]}" if i < len(self.client_pos) else ""
+            notes.append(f"The sheet had {have}{where} — it is now CHANGED to {text}.")
+        # Compare with the number that was TYPED last: a number kept from an
+        # earlier batch is far from the new ones without anything being wrong.
+        prev_text = next((n for n, typed in zip(reversed(self._numbers), reversed(self._typed)) if typed), None)
+        try:
+            prev, cur = int(prev_text), int(text)
+        except (TypeError, ValueError):
+            return "  ".join(notes)
+        if cur < prev:
+            notes.append(f"Check: {text} is LOWER than the number before it ({prev}).")
+        elif cur - prev > 50:
+            notes.append(f"Check: {text} is {cur - prev} higher than the number before it ({prev}) — typo?")
+        return "  ".join(notes)
 
     def add_current(self):
         t = self.input.text().strip()
         if not t:
             return
-        self.list.addItem(t)
+        problem = self.problem_with(t)
+        if problem:
+            self.note.setStyleSheet("color: #f38ba8; font-weight: 600;")
+            self.note.setText("⛔  " + problem)
+            self.input.selectAll()
+            self.input.setFocus()
+            QtWidgets.QApplication.beep()
+            return
+        warn = self.soft_warning(t)
+        self.note.setStyleSheet("color: #f9e2af;")
+        self.note.setText(("⚠  " + warn) if warn else "")
+        i = len(self._numbers)
+        have = self._known_for(i)
+        kept = bool(have) and t.upper() == have.upper()
+        self._numbers.append(t)
+        self._typed.append(not kept)
+        po = f"   →   client PO {self.client_pos[i]}" if i < len(self.client_pos) else ""
+        self.list.addItem(f"{i + 1:>3}.   {t}{po}" + ("   (as in the sheet)" if kept else ""))
+        self.list.scrollToBottom()
         self.input.clear()
+        self.input.setFocus()
+        self._refresh()
+
+    def remove_last(self):
+        if not self._numbers:
+            return
+        self._numbers.pop()
+        self._typed.pop()
+        self.list.takeItem(self.list.count() - 1)
+        self.note.setText("")
+        self._refresh()
         self.input.setFocus()
 
     def clear_all(self):
+        self._numbers.clear()
+        self._typed.clear()
         self.list.clear()
+        self.note.setText("")
+        self._refresh()
+
+    def finish(self):
+        """Done: a number still in the box counts; the list must match the sheet."""
+        if self.input.text().strip():
+            before = len(self._numbers)
+            self.add_current()
+            if len(self._numbers) == before:
+                return                  # it was refused — the reason is on screen
+        total = len(self.client_pos)
+        if total and len(self._numbers) != total:
+            self.note.setStyleSheet("color: #f38ba8; font-weight: 600;")
+            self.note.setText(
+                f"⛔  {len(self._numbers)} number(s) entered, but the sheet has {total} orders. "
+                "Each order needs its own PM number — the next one is for client PO "
+                f"{self.client_pos[len(self._numbers)]}." if len(self._numbers) < total else
+                f"⛔  {len(self._numbers)} number(s) entered, but the sheet has only {total} orders.")
+            QtWidgets.QApplication.beep()
+            return
+        self.accept()
 
     def values(self):
-        return [self.list.item(i).text() for i in range(self.list.count())]
+        return list(self._numbers)
+
+
+# --- Review dialog (used when the vendor browser is hidden) -------------------
+class ReviewOrderDialog(QtWidgets.QDialog):
+    """Shows what a vendor script is about to submit: the facts it read off the
+    checkout page plus a screenshot.  Returns 'submit', 'skip' or 'later'."""
+
+    def __init__(self, summary: dict, parent=None):
+        super().__init__(parent)
+        self.choice = "later"
+        vendor = str(summary.get("vendor", "vendor")).title()
+        po = str(summary.get("po", ""))
+        self.setWindowTitle(f"Review {vendor} order — PO {po}")
+        self.resize(760, 720)
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(16, 16, 16, 14)
+        v.setSpacing(10)
+
+        head = QtWidgets.QLabel(f"{vendor} order ready to submit — PO {po}")
+        head.setStyleSheet("font-size: 12pt; font-weight: 600; color: #89b4fa;")
+        v.addWidget(head)
+
+        blocked = str(summary.get("blocked") or "").strip()
+        if blocked:
+            warn = QtWidgets.QLabel("⛔  Not ready to submit: " + blocked)
+            warn.setWordWrap(True)
+            warn.setStyleSheet("color: #f38ba8; font-weight: 600;")
+            v.addWidget(warn)
+        for w in (summary.get("warnings") or []):
+            lab = QtWidgets.QLabel("⚠  " + str(w))
+            lab.setWordWrap(True)
+            lab.setStyleSheet("color: #f9e2af;")
+            v.addWidget(lab)
+
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(6)
+
+        def row(label, key, fallback=""):
+            val = str(summary.get(key) or fallback).strip()
+            if not val:
+                return
+            lab = QtWidgets.QLabel(val)
+            lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lab.setStyleSheet("color: #cdd6f4;")
+            form.addRow(label, lab)
+
+        row("Client PO", "client_po")
+        units = str(summary.get("units") or "").strip()
+        expected = str(summary.get("expected_units") or "").strip()
+        if units or expected:
+            text = units or "?"
+            if expected:
+                text += f"   (upload file: {expected})"
+            lab = QtWidgets.QLabel(text)
+            lab.setStyleSheet("color: #cdd6f4;")
+            form.addRow("Units", lab)
+        row("Items", "items")
+        row("Total", "total")
+        row("Ship to", "ship_to")
+        row("Ship via", "ship_via")
+        row("PO on the order", "po_field")
+        row("Cancel date", "cancel_date")
+        v.addLayout(form)
+
+        shot = str(summary.get("screenshot") or "")
+        if shot and os.path.isfile(shot):
+            from PySide6 import QtGui
+            pix = QtGui.QPixmap(shot)
+            if not pix.isNull():
+                if pix.width() > 700:
+                    pix = pix.scaledToWidth(700, Qt.SmoothTransformation)
+                img = QtWidgets.QLabel()
+                img.setPixmap(pix)
+                img.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+                area = QtWidgets.QScrollArea()
+                area.setWidget(img)
+                area.setWidgetResizable(False)
+                area.setMinimumHeight(260)
+                v.addWidget(area, 1)
+        else:
+            v.addStretch(1)
+
+        btns = QtWidgets.QHBoxLayout()
+        btn_later = QtWidgets.QPushButton("Decide later")
+        btn_later.setProperty("btnstyle", "util")
+        btn_skip = QtWidgets.QPushButton("Skip this order")
+        btn_skip.setProperty("btnstyle", "danger")
+        btn_submit = QtWidgets.QPushButton("🚀  Submit order")
+        btn_submit.setProperty("btnstyle", "go")
+        btn_submit.setDefault(False)            # never submit on a stray Enter
+        btn_submit.setAutoDefault(False)
+        btn_skip.setAutoDefault(False)
+        btn_later.setAutoDefault(False)
+        btns.addWidget(btn_later)
+        btns.addStretch(1)
+        btns.addWidget(btn_skip)
+        btns.addWidget(btn_submit)
+        v.addLayout(btns)
+
+        btn_later.clicked.connect(lambda: self._pick("later"))
+        btn_skip.clicked.connect(lambda: self._pick("skip"))
+        btn_submit.clicked.connect(lambda: self._pick("submit"))
+
+    def _pick(self, what):
+        self.choice = what
+        self.accept()
 
 # --- Manage Profiles Dialog ---------------------------------------------------
 class ManageProfilesDialog(QtWidgets.QDialog):
@@ -768,7 +1199,7 @@ class ManageProfilesDialog(QtWidgets.QDialog):
             self.wrg_email.clear()
             self.wrg_password.clear()
             self.workspace_dir.setText(APP_DIR)
-            self.download_dir.setText(native_path(data.get('download_dir', "")))
+            self.download_dir.setText("")
             return
 
         n = cur.text()
@@ -820,7 +1251,8 @@ class ManageProfilesDialog(QtWidgets.QDialog):
         if it:
             old = it.text()
             new = self.name.text().strip() or old
-            data = {
+            data = dict(self.profiles.get(old, {}))     # keep keys this form does not edit
+            data.update({
                 "admin_email": self.admin_email.text().strip(),
                 "admin_password": self.admin_password.text(),
                 "initials": self.initials.text().strip() or "MY",
@@ -832,7 +1264,7 @@ class ManageProfilesDialog(QtWidgets.QDialog):
                 "propper_password": self.propper_password.text(),
                 "workspace_dir": native_path(self.workspace_dir.text().strip() or APP_DIR),
                 "download_dir": native_path(self.download_dir.text().strip()),
-            }
+            })
             if new != old:
                 self.profiles.pop(old, None)
                 self.profiles[new] = data
@@ -843,9 +1275,127 @@ class ManageProfilesDialog(QtWidgets.QDialog):
         QtWidgets.QMessageBox.information(self, "Saved", "Profiles saved.")
 
 # --- Process Runner -----------------------------------------------------------
+# Programs that drive a browser for a script.  One of these still running after
+# its script has ended is a leftover, and the only kind the app closes itself.
+_DRIVER_EXES = ("chromedriver", "msedgedriver", "geckodriver")
+
+
+def _process_table():
+    """{pid: (parent pid, program name)} of everything running right now, or
+    None when Windows will not say.  Never raises."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Entry(ctypes.Structure):          # PROCESSENTRY32W
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+                        ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)       # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            entry = _Entry()
+            entry.dwSize = ctypes.sizeof(entry)
+            table = {}
+            more = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while more:
+                table[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
+                more = k32.Process32NextW(snap, ctypes.byref(entry))
+            return table or None
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return None
+
+
+def _process_created(pid: int):
+    """When the process was started (seconds, same clock as time.time()), or
+    None when that cannot be read.  Never raises."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.OpenProcess(0x1000, False, int(pid))        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            made, gone, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(handle, ctypes.byref(made), ctypes.byref(gone),
+                                       ctypes.byref(kernel), ctypes.byref(user)):
+                return None
+            ticks = (made.dwHighDateTime << 32) | made.dwLowDateTime     # 100 ns since 1601
+            return ticks / 1e7 - 11644473600.0
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _leftover_drivers(script_pid: int, started_at: float) -> list:
+    """Browser drivers a script that has ended left running: [(pid, name)].
+
+    Only a driver that can be tied to that script counts: its parent is the
+    script (or a process that no longer exists) AND it was started after the
+    script was.  Any other driver on this PC is someone else's and is never
+    touched."""
+    table = _process_table()
+    if not table:
+        return []
+    found = []
+    for pid, (parent, name) in table.items():
+        if not name.lower().startswith(_DRIVER_EXES):
+            continue
+        if parent != script_pid and parent in table:
+            continue                    # its parent is alive and is not our script
+        born = _process_created(pid)
+        if born is None or born < started_at - 2.0:
+            continue
+        found.append((pid, name))
+    return found
+
+
+def _taskkill_tree(pid: int) -> bool:
+    """End a process and everything it started.  False when that could not
+    even be attempted (not Windows, taskkill missing)."""
+    if os.name != "nt":
+        return False
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return True
+    except Exception:
+        return False
+
+
 class ProcWorker(QtCore.QThread):
     line = Signal(str)
     finished = Signal(int)
+
+    # A script's output only ends when EVERY process holding it has ended, and a
+    # browser driver the script started holds it too.  Once the script's own
+    # process is gone and nothing has arrived for this long, the worker stops
+    # waiting (see _close_leftovers) instead of keeping the app busy for ever.
+    LEFTOVER_GRACE_SECS = 3.0
 
     def __init__(self, cmd, cwd=None, env=None, stdin_pipe=False, parent=None):
         super().__init__(parent)
@@ -856,12 +1406,45 @@ class ProcWorker(QtCore.QThread):
         self.env.setdefault("PYTHONUTF8", "1")
         self.stdin_pipe = stdin_pipe
         self.proc: subprocess.Popen | None = None
+        self.tag = ""               # what the log calls this script
+        self.script = ""            # its file name, e.g. "PMtoWRG.py"
+        # is_running() must be true from the moment the worker is started, not
+        # from the moment the process exists: a second click in between used to
+        # see "nothing running" and start a second copy of the script.
+        self._launched = False
+        self._ended = False
+        self._killed = False
+        self._started_at = 0.0
+        # "closed" = the script ended without closing its browser and the app
+        # closed it; "running" = something else it started is still running.
+        self.left_behind = ""
+
+    def start(self, *args, **kwargs):
+        self._launched = True
+        super().start(*args, **kwargs)
+
+    @staticmethod
+    def _pump(stream, lines) -> None:
+        """Helper thread: hand the script's output over line by line; None
+        marks its end."""
+        try:
+            for text in stream:
+                lines.put(text)
+        except Exception as e:          # noqa: BLE001
+            lines.put(f"[ERROR] Reading the script's output failed: {e}\n")
+        finally:
+            lines.put(None)
 
     def run(self):
+        rc = 1
         try:
             if isinstance(self.cmd, list) and self.cmd and self.cmd[0] == PYTHON_EXE:
                 if '-u' not in self.cmd:
                     self.cmd.insert(1, '-u')
+            if self._killed:        # "Kill" landed before the process existed
+                self.line.emit("⛔ Stopped before it started.")
+                return
+            self._started_at = time.time()
             self.proc = subprocess.Popen(
                 self.cmd,
                 cwd=self.cwd,
@@ -873,14 +1456,83 @@ class ProcWorker(QtCore.QThread):
                 encoding='utf-8',
                 errors='replace',
             )
+            if self._killed:        # ...or in the instant it was being created
+                self._kill_tree()
             assert self.proc.stdout is not None
-            for line in self.proc.stdout:
-                self.line.emit(line.rstrip('\n'))
+            # The output is read by a helper thread, not here: reading only
+            # ends when every process holding the output has ended, and
+            # Selenium starts chromedriver in a way that makes it hold the
+            # script's output as well.  A script that dies without closing its
+            # browser (ended in Task Manager, a hard crash) used to leave this
+            # loop — and with it the whole app — waiting for ever, with "Kill
+            # Current Task" unable to help because the script was already gone.
+            lines: queue.Queue = queue.Queue()
+            threading.Thread(target=self._pump, args=(self.proc.stdout, lines),
+                             name="tsg-script-output", daemon=True).start()
+            quiet_since = None      # script gone AND nothing arriving, since when
+            while True:
+                try:
+                    text = lines.get(timeout=0.2)
+                except queue.Empty:
+                    if self.proc.poll() is None:
+                        continue                # still working, just silent
+                    now = time.monotonic()
+                    if quiet_since is None:
+                        quiet_since = now
+                    elif self._killed or now - quiet_since >= self.LEFTOVER_GRACE_SECS:
+                        # ("Kill Current Task" does not sit out the grace period.)
+                        self._close_leftovers(lines)
+                        break
+                    continue
+                if text is None:
+                    break                       # the normal end: everything was read
+                quiet_since = None
+                self.line.emit(text.rstrip('\n'))
             self.proc.wait()
-            self.finished.emit(self.proc.returncode)
+            rc = self.proc.returncode
         except Exception as e:
             self.line.emit(f"[ERROR] {e}")
-            self.finished.emit(1)
+            rc = 1
+        finally:
+            # Set BEFORE the signal: the slots it reaches start the next step,
+            # and that step's "is anything still running?" check must not see
+            # this worker.
+            self._ended = True
+            self.finished.emit(rc)
+
+    def _close_leftovers(self, lines) -> None:
+        """The script's own process has ended but its output is still open:
+        something it started is still running.  A browser driver is closed
+        (with its browser); anything else is left alone.  Either way the worker
+        stops waiting, so the app is free again."""
+        assert self.proc is not None
+        what = self.tag or self.script or "The script"
+        drivers = _leftover_drivers(self.proc.pid, self._started_at)
+        for pid, _name in drivers:
+            _taskkill_tree(pid)
+        if not drivers:
+            self.left_behind = "running"
+            self.line.emit(f"[WARN] {what} has ended, but something it started is still running in the "
+                           "background. The app is not waiting for it.")
+            return
+        # With the driver gone the output ends by itself; pick up anything
+        # that was still on its way.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                text = lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if text is None:
+                break
+            self.line.emit(text.rstrip('\n'))
+        self.left_behind = "closed"
+        if self.proc.returncode == 0 or self._killed:
+            how = "ended"
+        else:
+            how = "stopped unexpectedly (it was ended from outside, or it crashed)"
+        self.line.emit(f"[WARN] {what} {how} without closing its browser. "
+                       "The leftover browser has been closed.")
 
     def send_enter(self):
         if self.proc and self.proc.stdin:
@@ -899,21 +1551,33 @@ class ProcWorker(QtCore.QThread):
                 self.line.emit(f"[ERROR] Failed to send input: {e}")
 
     def is_running(self) -> bool:
-        try:
-            return self.proc is not None and self.proc.poll() is None
-        except Exception:
-            return False
+        """True from start() until the script has exited — including the
+        moment before its process has been created."""
+        return self._launched and not self._ended
+
+    def _kill_tree(self) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        if not _taskkill_tree(proc.pid):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def terminate_now(self):
+        """Stop the script AND everything it started.
+
+        proc.terminate() alone killed only the Python process; its Chrome and
+        chromedriver children lived on (often off-screen), piling up and
+        holding the vendor session open."""
+        self._killed = True         # also stops a worker whose process does not exist yet
         if not self.proc:
             return
+        self.line.emit("⛔ Terminating current task...")
+        self._kill_tree()
         try:
-            self.line.emit("⛔ Terminating current task...")
-            self.proc.terminate()
-        except Exception:
-            pass
-        try:
-            self.proc.wait(timeout=2.0)
+            self.proc.wait(timeout=3.0)
         except Exception:
             try:
                 self.line.emit("⛔ Forcing kill...")
@@ -1008,8 +1672,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.showMaximized()   # open full-screen by default
 
         self.running = RunningState()
-        self.pipeline_active = False
+        self._pipeline_active = False   # see the pipeline_active property
+        self._vendor_chain_active = False   # "Place Orders with Vendors" is between/inside its steps
+        self._kill_count = 0            # bumped by Kill Current Task; running chains compare against it
         self.active_workers = []
+        self.pending_review = None      # {worker, po, summary, sent_at} while a script waits for review
+        self._review_dialog = None      # the open ReviewOrderDialog, if any
 
         # ── Central widget ──────────────────────────────────────────────────
         central = QtWidgets.QWidget()
@@ -1068,6 +1736,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_finalize_vendor = self._btn("🚀  Finalize With Vendor", "verify")
         self.btn_finalize_vendor.setEnabled(False)
         self.btn_finalize_vendor.setToolTip("Review the order in the browser, then click to submit it")
+        self.btn_skip_vendor = self._btn("⏭  Skip This Order", "util")
+        self.btn_skip_vendor.setEnabled(False)
+        self.btn_skip_vendor.setToolTip("Leave the order that is waiting for review unplaced and move on")
 
         # Utilities
         self.btn_clear_pdf      = self._btn("🧹  Clear PDF Folder",      "util")
@@ -1116,13 +1787,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_finalize_vendor2.setEnabled(False)
         self.btn_finalize_vendor2.setToolTip("Review the order in the browser, then click to submit it")
         self.btn_get_order_ids = self._btn("🔍  Get Order IDs",             "step")
+        self.btn_verify_orders = self._btn("📧  Check Orders vs Vendor E-mails", "step")
+        self.btn_verify_orders.setToolTip(
+            "Compares every Wrangler and Propper order in the sheet with the vendor's own\n"
+            "acknowledgment e-mail (order number, PO, quantities, ship-to).\n"
+            "Reads Outlook only — it never opens a vendor website. Outlook must be open.")
+        self.btn_check_pm = self._btn("🔢  Check PM Numbers vs Admin", "step")
+        self.btn_check_pm.setToolTip(
+            "Compares the PM number of every row (column G) with the PM number the Broberry admin\n"
+            "shows for that customer PO. Runs by itself before 'Place Orders with Vendors'.\n"
+            "Read-only: it only opens the admin's order list, without a window.")
 
         # ── Main Workflow (always visible) ──────────────────────────────────
         main_group = QtWidgets.QGroupBox("Main Workflow")
         main_lay = QtWidgets.QVBoxLayout(main_group)
         main_lay.setSpacing(4)
         for btn in (self.btn_run_to_pm, self.btn_wrg,
-                    self.btn_verify, self.btn_finalize_vendor):
+                    self.btn_verify, self.btn_finalize_vendor, self.btn_skip_vendor):
             main_lay.addWidget(btn)
         sidebar_layout.addWidget(main_group)
 
@@ -1135,6 +1816,42 @@ class MainWindow(QtWidgets.QMainWindow):
             util_lay.addWidget(btn)
         sidebar_layout.addWidget(util_group)
 
+        # ── Run options (how the vendor browsers run) ───────────────────────
+        opt_group = QtWidgets.QGroupBox("Run Options")
+        opt_lay = QtWidgets.QVBoxLayout(opt_group)
+        opt_lay.setSpacing(5)
+        self.browser_mode_combo = QtWidgets.QComboBox()
+        self.browser_mode_combo.addItem("Browser: Visible", "visible")
+        self.browser_mode_combo.addItem("Browser: Background", "background")
+        self.browser_mode_combo.addItem("Browser: Headless", "headless")
+        self.browser_mode_combo.setToolTip(
+            "Visible — the browser window opens as before.\n"
+            "Background — a real window parked off-screen so you can keep working;\n"
+            "   it comes back by itself whenever a site needs you.\n"
+            "Headless — no window at all (Ariat, Propper, Broberry shop + download).\n"
+            "   Reviews are shown in this app instead.\n"
+            "Wrangler always needs a window for its 'confirm you are human' check:\n"
+            "   with Background or Headless it is parked off-screen after login.")
+        opt_lay.addWidget(self.browser_mode_combo)
+        self.chk_auto_submit = QtWidgets.QCheckBox("Auto-submit verified orders")
+        self.chk_auto_submit.setToolTip(
+            "Ariat and Propper: submit an order WITHOUT the review pause when every\n"
+            "check passes (cart matches the upload file, ship-to verified on the page,\n"
+            "PO number in place). An order with any warning still stops for review.\n"
+            "(Wrangler has always submitted without a pause.)")
+        opt_lay.addWidget(self.chk_auto_submit)
+        self.chk_dry_run = QtWidgets.QCheckBox("Test run (don't submit)")
+        self.chk_dry_run.setToolTip(
+            "Vendor scripts do every step EXCEPT the final submit, then empty the cart.\n"
+            "Nothing is placed or recorded. Use it to check a batch end to end.")
+        opt_lay.addWidget(self.chk_dry_run)
+        sidebar_layout.addWidget(opt_group)
+        self._load_run_options()
+        self.browser_mode_combo.currentIndexChanged.connect(lambda _i: self._save_run_options())
+        self.chk_auto_submit.toggled.connect(lambda _c: self._save_run_options())
+        self.chk_dry_run.toggled.connect(
+            lambda on: self.log("🧪 Test run ON — vendor scripts will NOT submit anything." if on
+                                else "🧪 Test run off — vendor scripts place orders normally."))
         # ── Collapsible sections helper ─────────────────────────────────────
         def _collapsible(title, widgets):
             """Create a toggle header + hidden content panel."""
@@ -1186,10 +1903,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # ── Individual Steps (collapsible) ──────────────────────────────────
         sidebar_layout.addWidget(_collapsible("Individual Steps", [
             self.btn_extract, self.btn_broberry, self.btn_download,
-            self.btn_run_to_pm_ind, self.btn_enter_pm,
+            self.btn_run_to_pm_ind, self.btn_enter_pm, self.btn_check_pm,
             self.btn_wrg_only, self.btn_ariat_only, self.btn_propper_only,
             self.btn_verify2, self.btn_finalize_vendor2,
-            self.btn_get_order_ids,
+            self.btn_get_order_ids, self.btn_verify_orders,
         ]))
 
         sidebar_layout.addStretch(1)
@@ -1239,6 +1956,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_wrg.clicked.connect(self.run_orders_with_vendor)
         self.btn_verify.clicked.connect(self.verification_complete)
         self.btn_finalize_vendor.clicked.connect(self.finalize_vendor_order)
+        self.btn_skip_vendor.clicked.connect(self.skip_vendor_order)
 
         # Utilities
         self.btn_clear_pdf.clicked.connect(self.clear_pdf_folder)
@@ -1259,8 +1977,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Individual Steps
         self.btn_extract.clicked.connect(self.run_extract_pdf)
-        self.btn_broberry.clicked.connect(lambda: self.run_script("BroberryShop.py"))
-        self.btn_download.clicked.connect(lambda: self.run_script("ShoptoPM.py"))
+        self.btn_broberry.clicked.connect(
+            lambda: None if self._refuse_if_busy("Place in Broberry Shop") else self.run_script("BroberryShop.py"))
+        self.btn_download.clicked.connect(lambda: self.run_download_xml())
         self.btn_run_to_pm_ind.clicked.connect(self.run_to_pm_manual)
         self.btn_enter_pm.clicked.connect(self.enter_pm_numbers_manual)
         self.btn_wrg_only.clicked.connect(self.run_pm_to_wrg)
@@ -1269,9 +1988,107 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_verify2.clicked.connect(self.verification_complete)
         self.btn_finalize_vendor2.clicked.connect(self.finalize_vendor_order)
         self.btn_get_order_ids.clicked.connect(self.run_get_order_ids)
+        self.btn_verify_orders.clicked.connect(lambda: self.run_verify_orders())
+        self.btn_check_pm.clicked.connect(lambda: self.run_check_pm_numbers())
 
         # ── Initialize paths/UI for selected profile ────────────────────────
         self.refresh_paths_and_ui()
+        if _runlog is None:
+            # Without it nothing can be checked against the placed-orders
+            # record — say so where it cannot be missed, not just in passing.
+            self.log(f"[ERROR] tsg_runlog.py could not be loaded ({_RUNLOG_ERROR}). The vendor steps will "
+                     "not run and finished orders will not be archived until it is back in the app folder.")
+            QtCore.QTimer.singleShot(0, lambda: QtWidgets.QMessageBox.critical(
+                self, "A program file is missing",
+                "tsg_runlog.py could not be loaded:\n\n" + _RUNLOG_ERROR + "\n\n"
+                "It keeps the record of which orders were placed. Until it is back in the app folder "
+                "the vendor steps will not run. Use 'Update App' or reinstall the scripts."))
+
+    # ── What is running right now ────────────────────────────────────────────
+    @property
+    def pipeline_active(self) -> bool:
+        return self._pipeline_active
+
+    @pipeline_active.setter
+    def pipeline_active(self, value) -> None:
+        self._pipeline_active = bool(value)
+        self._refresh_busy_ui()
+
+    def _running_workers(self) -> list:
+        return [w for w in self.active_workers if getattr(w, "is_running", None) and w.is_running()]
+
+    def _busy_reason(self) -> str:
+        """'' when nothing is going on, else what is (for the log)."""
+        running = self._running_workers()
+        if running:
+            return (running[0].tag or "A script") + " is still running"
+        if self._vendor_chain_active:
+            return "'Place Orders with Vendors' is still in progress"
+        if self._pipeline_active:
+            return "a pipeline is still in progress"
+        return ""
+
+    def _refuse_if_busy(self, what: str) -> bool:
+        """True (after saying why) when `what` must not start now.  Everything
+        that starts a script or resets batch files asks here first — one job at
+        a time: two scripts on the same sheet, cart or vendor account is how
+        orders got doubled and files went missing."""
+        why = self._busy_reason()
+        if why:
+            self.log(f"[INFO] {what} was not started: {why}. Wait for it to finish, or use Kill Current Task ⛔.")
+            return True
+        other = self._foreign_run()
+        if other:
+            self.log(f"[INFO] {what} was not started: {other} is still working in this folder. It was not started "
+                     "from this window (the app was closed while it ran, or a second window is open).")
+            self.log("       Wait until it has finished — it stops by itself — then click again.")
+            return True
+        return False
+
+    # What each script holds while it works in a workspace (tsg_common.acquire_run_lock).
+    _RUN_LOCKS = (("shop", "'Place in Broberry Shop'"), ("download", "'Download XML'"),
+                  ("wrangler", "a Wrangler run"), ("ariat", "an Ariat run"), ("propper", "a Propper run"))
+
+    def _foreign_run(self) -> str:
+        """A TSG script that is working in this workspace although nothing is
+        running in this window: the app was closed (or crashed) while it ran,
+        or a second window / a double-clicked script started it.  '' when there
+        is none.  Resetting the sheet or starting the same step next to it is
+        how a batch gets mixed up."""
+        if _runlog is None or not hasattr(_runlog, "run_lock_busy"):
+            return ""
+        try:
+            ws = self.paths()["ws"]
+        except Exception:
+            return ""
+        for name, label in self._RUN_LOCKS:
+            try:
+                if _runlog.run_lock_busy(ws, name):
+                    return label
+            except Exception:
+                continue
+        return ""
+
+    def _refresh_busy_ui(self) -> None:
+        """Profile and Run Options are fixed while anything runs: each script
+        reads them when it starts, so changing them mid-chain used to give the
+        next vendor a different mode (a test run turning into a real one) or a
+        different profile's workspace and logins."""
+        busy = bool(self._busy_reason())
+        for name in ("profile_combo", "btn_manage", "browser_mode_combo", "chk_auto_submit", "chk_dry_run"):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setEnabled(not busy)
+        # ...and the PC stays awake for exactly as long as something runs.
+        if busy != getattr(self, "_awake_held", False):
+            self._awake_held = busy
+            try:
+                keep_pc_awake(busy)
+            except Exception:
+                pass
+
+    def _cancelled_since(self, kills_at_start: int) -> bool:
+        return self._kill_count != kills_at_start
 
     # ── Button factory ───────────────────────────────────────────────────────
     def _btn(self, text: str, style: str = "") -> QtWidgets.QPushButton:
@@ -1288,43 +2105,549 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_finalize_enabled(self, on: bool):
         self.btn_finalize_vendor.setEnabled(on)
         self.btn_finalize_vendor2.setEnabled(on)
+        if hasattr(self, "btn_skip_vendor"):
+            self.btn_skip_vendor.setEnabled(on)
 
+    # --- Run options (browser mode / auto-submit / test run) ----------------
+    def _load_run_options(self):
+        name = self.profile_combo.currentText().strip()
+        data = self.profiles.get(name, {})
+        mode = str(data.get("browser_mode", "visible")).lower()
+        idx = self.browser_mode_combo.findData(mode)
+        self.browser_mode_combo.blockSignals(True)
+        self.browser_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.browser_mode_combo.blockSignals(False)
+        self.chk_auto_submit.blockSignals(True)
+        self.chk_auto_submit.setChecked(bool(data.get("auto_submit", False)))
+        self.chk_auto_submit.blockSignals(False)
+
+    def _save_run_options(self):
+        name = self.profile_combo.currentText().strip()
+        if name not in self.profiles:
+            return
+        self.profiles[name]["browser_mode"] = self.browser_mode_combo.currentData() or "visible"
+        self.profiles[name]["auto_submit"] = bool(self.chk_auto_submit.isChecked())
+        save_profiles(self.profiles)
+        self.log(f"⚙ Run options: browser={self.profiles[name]['browser_mode']}, "
+                 f"auto-submit={'on' if self.profiles[name]['auto_submit'] else 'off'}")
+
+    # --- Batch safety: archive instead of delete, never reset unplaced work ---
+    def _archive_completed_orders(self):
+        """Move the PDFs/CSVs of orders that every vendor has confirmed out of
+        the PDF folder; leave everything else exactly where it is."""
+        if _runlog is None:
+            self.log("[WARN] tsg_runlog.py is missing — PDFs/CSVs were left in place.")
+            return
+        ws = self.paths()["ws"]
+        try:
+            res = _runlog.archive_completed_orders(ws, self.log)
+            summary = _runlog.batch_summary(ws)
+        except Exception as e:
+            self.log(f"[WARN] Could not archive finished orders ({e}). PDFs/CSVs were left in place.")
+            return
+        if res["archived_orders"]:
+            self.log(f"🗄 {res['archived_orders']} finished order(s): {res['archived_files']} PDF/CSV "
+                     f"file(s) moved to {native_path(res['archive_dir'])}")
+        pending = summary["pending"]
+        if not pending:
+            self.log(f"✅ All {summary['total']} order(s) in this batch are placed with their vendors.")
+        else:
+            self.log(f"⚠ {len(pending)} of {summary['total']} order(s) are NOT fully placed — "
+                     "their PDFs/CSVs were kept:")
+            for row in pending[:40]:
+                self.log("    • " + _runlog.describe_row(row))
+            self.log("   Fix the cause and click 'Place Orders with Vendors' again — "
+                     "orders already placed are skipped.")
+        try:
+            _runlog.prune_archive(ws, log_fn=self.log)
+        except Exception:
+            pass
+
+    def _ledger_ready(self) -> bool:
+        """Before a step that reads or writes the placed-orders record: is the
+        record usable?  When it is missing or damaged but its backup copy is
+        there, offer to restore that copy.  False = do not start the step."""
+        if _runlog is None:
+            self.log("[ERROR] tsg_runlog.py is missing from the app folder — this step cannot run without it.")
+            return False
+        ws = self.paths()["ws"]
+        try:
+            _runlog.load_ledger(ws)
+            return True
+        except _runlog.LedgerError as e:
+            self.log(f"[ERROR] {e}")
+            problem = str(e)
+        except Exception as e:
+            self.log(f"[ERROR] Could not read the placed-orders record: {e}")
+            return False
+        info = None
+        try:
+            info = _runlog.backup_info(ws)
+        except Exception:
+            pass
+        QtWidgets.QApplication.alert(self, 0)
+        if not info:
+            QtWidgets.QMessageBox.critical(
+                self, "Placed-orders record cannot be used",
+                problem + "\n\nNothing was started.")
+            return False
+        if not self._ask_restore_backup(info):
+            self.log("[INFO] Nothing was started — the placed-orders record still needs attention.")
+            return False
+        try:
+            n = _runlog.restore_backup(ws)
+        except Exception as e:
+            self.log(f"[ERROR] The backup copy could not be restored: {e}")
+            return False
+        self.log(f"🗄 Placed-orders record restored from its backup copy ({n} order(s)). "
+                 "A damaged file, if there was one, was kept next to it as placed_orders.json.damaged_…")
+        return True
+
+    def _ask_restore_backup(self, info: dict) -> bool:
+        """The question behind _ledger_ready(): restore the backup copy of the
+        placed-orders record?  True = yes.  Closing the box means no."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Placed-orders record cannot be used")
+        box.setText(
+            "The record of which orders were placed (placed_orders.json) is missing or damaged, so "
+            "nothing can be sent to a vendor right now — every order would look unplaced.\n\n"
+            f"A backup copy from the last successful save exists: {info['entries']} order(s), "
+            f"saved {info['when']}.\n\nRestore the backup copy and continue?")
+        restore = box.addButton("Restore the backup copy", QtWidgets.QMessageBox.AcceptRole)
+        stop = box.addButton("Stop — I will look first", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(stop)
+        box.exec()
+        return box.clickedButton() is restore
+
+    # Scripts that read Processed_orders.xlsx as it is (Download XML rebuilds it
+    # and looks after the old one itself).
+    _USES_WORKBOOK = {"PMtoWRG.py", "PMtoARIAT.py", "PMtoPropper.py", "GetOrderId.py",
+                      "VerifyOrders.py", "Add_PM_Nums.py", "CheckPMNumbers.py"}
+
+    def _workbook_ready(self) -> bool:
+        """Before a step that reads Processed_orders.xlsx: is it a complete
+        file?  A damaged sheet (a crash or power cut while a program was saving
+        it) used to stop every step with an error nobody could act on.  When
+        the last good copy is next to it, offer to put that back.
+        False = do not start the step."""
+        if _runlog is None or not hasattr(_runlog, "workbook_state"):
+            return True
+        ws = self.paths()["ws"]
+        try:
+            state = _runlog.workbook_state(ws)
+            info = None if state == "ok" else _runlog.workbook_backup_info(ws)
+        except Exception as e:
+            self.log(f"[WARN] Could not check Processed_orders.xlsx: {e}")
+            return True
+        if state == "ok" or (state == "missing" and not info):
+            return True         # fine — or nothing there and nothing to restore (the step says so itself)
+        what = "is missing" if state == "missing" else "is damaged and cannot be opened"
+        self.log(f"[ERROR] Processed_orders.xlsx {what}.")
+        QtWidgets.QApplication.alert(self, 0)
+        if not info:
+            QtWidgets.QMessageBox.critical(
+                self, "Processed_orders.xlsx cannot be used",
+                f"Processed_orders.xlsx {what}, and there is no backup copy next to it.\n\n"
+                "The newest copy of the sheet is in the archive folder; 'Download XML' rebuilds it "
+                "from the CSV files.\n\nNothing was started.")
+            return False
+        if not self._ask_restore_workbook(what, info):
+            self.log("[INFO] Nothing was started — Processed_orders.xlsx still needs attention.")
+            return False
+        try:
+            kept = _runlog.restore_workbook_backup(ws)
+        except Exception as e:
+            self.log(f"[ERROR] The backup copy of the sheet could not be restored: {e}")
+            return False
+        self.log(f"🗄 Processed_orders.xlsx restored from its backup copy ({info['rows']} order row(s), "
+                 f"saved {info['when']})."
+                 + (f" The damaged file was kept as {os.path.basename(kept)}." if kept else ""))
+        self.log("   Vendor order numbers missing from column M are written again from the placed-orders "
+                 "record by the next vendor run.")
+        return True
+
+    def _sheet_free(self) -> bool:
+        """Before anything that reads or writes Processed_orders.xlsx: is it
+        out of Excel's hands?  A copy that is open there with nothing unsaved
+        is closed; one with unsaved changes is closed only when the person
+        says so.  False = nothing may start (it has been said in the log)."""
+        try:
+            path = self.paths()["processed"]
+        except Exception:
+            return True
+        return ensure_processed_orders_closed_path(path, self.log, ask=self._ask_unsaved_excel)
+
+    def _ask_unsaved_excel(self) -> str:
+        """Processed_orders.xlsx is open in Excel with unsaved changes.
+        Returns 'discard' or 'keep' (also when the box is simply closed)."""
+        QtWidgets.QApplication.alert(self, 0)
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Processed_orders.xlsx has unsaved changes in Excel")
+        box.setText(
+            "Processed_orders.xlsx is open in Excel and has changes that are NOT saved.\n\n"
+            "The step you started needs that file, so it cannot stay open in Excel.\n\n"
+            "• Go back — nothing is started. Save the workbook in Excel (Ctrl+S), then click the button again.\n"
+            "• Discard the Excel changes — the workbook is closed WITHOUT saving; whatever was typed since "
+            "its last save is lost.")
+        keep = box.addButton("Go back — I will save it first", QtWidgets.QMessageBox.RejectRole)
+        discard = box.addButton("Discard the Excel changes", QtWidgets.QMessageBox.DestructiveRole)
+        box.setDefaultButton(keep)
+        box.exec()
+        return "discard" if box.clickedButton() is discard else "keep"
+
+    def _ask_restore_workbook(self, what: str, info: dict) -> bool:
+        """The question behind _workbook_ready().  True = restore.  Closing the box means no."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Processed_orders.xlsx cannot be used")
+        box.setText(
+            f"Processed_orders.xlsx {what}.\n\n"
+            f"The last good copy is still there: {info['rows']} order row(s), saved {info['when']}.\n\n"
+            "Nothing is lost for orders that were already placed — they are in the placed-orders record "
+            "and will not be placed again.\n\nPut the last good copy back and continue?")
+        restore = box.addButton("Restore the last good copy", QtWidgets.QMessageBox.AcceptRole)
+        stop = box.addButton("Stop — I will look first", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(stop)
+        box.exec()
+        return box.clickedButton() is restore
+
+    def _confirm_new_batch(self) -> bool:
+        """Starting a batch resets Processed_orders.xlsx.  Ask first when the
+        current one still has orders that were never placed with a vendor."""
+        if _runlog is None:
+            reply = QtWidgets.QMessageBox.warning(
+                self, "Cannot check the current batch",
+                "tsg_runlog.py is missing, so the app cannot tell whether the current batch still has "
+                "orders that were never placed.\n\nStart a new batch anyway? (The current workbook is "
+                "copied before it is reset.)",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            return reply == QtWidgets.QMessageBox.Yes
+        try:
+            summary = _runlog.batch_summary(self.paths()["ws"])
+        except getattr(_runlog, "LedgerError", ()) as e:
+            # Cannot tell which orders are placed: do not reset the batch silently.
+            self.log(f"[ERROR] {e}")
+            reply = QtWidgets.QMessageBox.warning(
+                self, "Placed-orders record cannot be read",
+                "The record of which orders were placed (placed_orders.json) cannot be read, so "
+                "the app cannot tell whether the current batch is finished.\n\n"
+                "Start a new batch anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            return reply == QtWidgets.QMessageBox.Yes
+        except Exception as e:
+            # The workbook itself cannot be read (open elsewhere, damaged).  It
+            # used to be reset without a word in exactly this case.
+            self.log(f"[WARN] The current Processed_orders.xlsx cannot be read: {e}")
+            reply = QtWidgets.QMessageBox.warning(
+                self, "Current workbook cannot be read",
+                "The current Processed_orders.xlsx cannot be read, so the app cannot tell whether it "
+                f"still holds orders that were never placed.\n\n({e})\n\n"
+                "Start a new batch anyway? (A copy of the workbook is kept in the archive folder.)",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            return reply == QtWidgets.QMessageBox.Yes
+        pending = summary["pending"]
+        if not pending:
+            return True
+        lines = "\n".join("  • " + _runlog.describe_row(r) for r in pending[:12])
+        more = f"\n  … and {len(pending) - 12} more" if len(pending) > 12 else ""
+        reply = QtWidgets.QMessageBox.warning(
+            self, "Unfinished orders in the current batch",
+            f"{len(pending)} order(s) in Processed_orders.xlsx have not been placed with "
+            f"their vendor yet:\n\n{lines}{more}\n\n"
+            "Starting a new batch builds the sheet again from the PDF folder (a backup is kept in the "
+            "archive folder). Orders whose files are still in the PDF folder stay in it with their PM "
+            "numbers; the others leave the sheet.\n\n"
+            "Start a new batch anyway?",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+        return reply == QtWidgets.QMessageBox.Yes
+
+    def _ask_unfinished_batch(self, status: dict) -> str:
+        """A pipeline button was clicked while a batch is under way.
+        Returns 'continue', 'new' or 'cancel'."""
+        QtWidgets.QApplication.alert(self, 0)
+        new_pdfs = list(status.get("new_pdfs") or [])
+        dropped = list(status.get("dropped") or [])
+        text = f"The sheet already holds a batch that is not finished:\n\n  {status['line']}\n\n"
+        if new_pdfs:
+            shown = "\n".join("  • " + n for n in new_pdfs[:5])
+            more = f"\n  … and {len(new_pdfs) - 5} more" if len(new_pdfs) > 5 else ""
+            text += (f"The PDF folder holds {len(new_pdfs)} PDF(s) that are NOT in the sheet yet:\n"
+                     f"{shown}{more}\n\n")
+        text += ("• New batch from the PDF folder — reads every PDF in the folder and builds the sheet again. "
+                 "Orders of the current batch whose files are still in the folder stay in it and keep their "
+                 "PM numbers; orders that are already placed are never placed again.\n")
+        if dropped:
+            text += (f"   ⚠ {len(dropped)} unfinished order(s) have NO files in the PDF folder any more and would "
+                     f"leave the sheet: {', '.join(dropped[:6])}{' …' if len(dropped) > 6 else ''} "
+                     "(a copy of the sheet is kept in the archive folder).\n")
+        text += ("• Continue this batch — reads no PDF; it carries on with the first step that is still missing"
+                 + (f". The {len(new_pdfs)} new PDF(s) are left alone.\n" if new_pdfs else ".\n"))
+        text += "• Cancel — nothing happens."
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Question)
+        box.setWindowTitle("A batch is already under way")
+        box.setText(text)
+        cont = box.addButton("Continue this batch", QtWidgets.QMessageBox.AcceptRole)
+        new = box.addButton("New batch from the PDF folder", QtWidgets.QMessageBox.ActionRole)
+        box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+        # Enter does what the folder asks for: new PDFs -> read them; none -> carry on.
+        box.setDefaultButton(new if new_pdfs else cont)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is cont:
+            return "continue"
+        if clicked is new:
+            return "new"
+        return "cancel"
+
+    def _pdf_folder_view(self, ws: str) -> dict:
+        """What the PDF folder holds next to the batch in the sheet:
+        {'new_pdfs': PDFs that belong to no order in the sheet,
+         'dropped': unfinished orders whose files are gone (a new batch could not read them again)}."""
+        view = {"new_pdfs": [], "dropped": []}
+        if _runlog is None or not hasattr(_runlog, "pdfs_not_in_sheet"):
+            return view
+        try:
+            view["new_pdfs"] = _runlog.pdfs_not_in_sheet(ws)
+            view["dropped"] = [(r["po"] or r["client_po"]) for r in _runlog.unfinished_without_files(ws)]
+        except Exception:
+            pass                        # the question is still asked, without these details
+        return view
+
+    def _batch_decision(self) -> str:
+        """Before a pipeline starts a new batch: 'new' (go ahead), 'continue'
+        (carry on with the batch that is under way) or 'cancel'."""
+        ws = self.paths()["ws"]
+        st = self._batch_status(ws)
+        if st and st["placed"] < st["total"]:
+            st.update(self._pdf_folder_view(ws))
+            return self._ask_unfinished_batch(st)
+        # Nothing unfinished that can be read: the plain guard (it also covers
+        # a sheet or a record that cannot be read at all).
+        return "new" if self._confirm_new_batch() else "cancel"
+
+    def continue_batch(self, then_vendors: bool, on_done=None) -> None:
+        """Carry on with the batch in the sheet from the first step it still
+        needs: PM numbers for the rows that have none, then (then_vendors) the
+        vendor orders.  Nothing is reset and no PDF is read again — so nothing
+        that already happened can happen twice."""
+        ws = self.paths()["ws"]
+        done = on_done if callable(on_done) else (lambda rc: None)
+        if not self._sheet_free():      # what Excel still holds unsaved is not in the file yet
+            done(1)
+            return
+        st = self._batch_status(ws)
+        if not st:
+            self.log("[INFO] There is no batch in the sheet to continue.")
+            done(1)
+            return
+        self.log("▶ Continuing the current batch: " + st["line"])
+        kills = self._kill_count
+
+        def vendors():
+            if not then_vendors:
+                self.log("◆ Every order has its PM number. Next: 'Place Orders with Vendors'.")
+                done(0)
+                return
+            self.run_orders_with_vendor(on_complete=done)
+
+        if not st["no_pm"]:
+            vendors()
+            return
+        self.log(f"   {st['no_pm']} order(s) have no PM number yet — enter the PM numbers for the sheet's rows, "
+                 "top to bottom. (If the orders are not in PM yet, do that first. Numbers the sheet already "
+                 "has are shown in the box: Enter keeps them.)")
+        nums = self.prompt_pm_numbers()
+        if not nums or not self.write_pm_numbers_excel(nums):
+            self.log("⏸ The batch is left as it is. Click the button again when you have the PM numbers.")
+            done(1)
+            return
+        self.log("▶︎ Running Add_PM_Nums.py…")
+        w = self.run_script("Add_PM_Nums.py", label="Add_PM_Nums.py")
+        if not w:
+            done(1)
+            return
+
+        def _after(rc):
+            if self._cancelled_since(kills):
+                return
+            if rc != 0:
+                self.log(f"[ERROR] Add_PM_Nums.py stopped with exit code {rc} — see its message above. "
+                         "Nothing was sent to a vendor.")
+                done(rc)
+                return
+            vendors()
+
+        w.finished.connect(_after)
+
+    # --- Review / human-needed prompts from vendor scripts -------------------
+    def _on_review_ready(self, worker, payload: str):
+        try:
+            summary = json.loads(payload)
+        except Exception:
+            summary = {}
+        po = str(summary.get("po", ""))
+        self._close_review_dialog()     # a dialog for an earlier order must not answer for this one
+        self.pending_review = {"worker": worker, "po": po, "summary": summary, "sent_at": 0.0}
+        self._set_finalize_enabled(True)
+        QtWidgets.QApplication.alert(self, 0)
+        hidden = str(summary.get("browser_mode", "visible")).lower() in ("headless", "background")
+        needs_eyes = bool(summary.get("blocked") or summary.get("warnings"))
+        if hidden or needs_eyes:
+            self._show_review_dialog()
+        else:
+            self.log(f"👀 PO {po}: review it in the browser, then click 'Finalize With Vendor' "
+                     "(or 'Skip This Order').")
+
+    def _show_review_dialog(self):
+        pr = self.pending_review
+        if not pr or self._review_dialog is not None:
+            return
+        dlg = ReviewOrderDialog(pr["summary"], self)
+        self._review_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            if self._review_dialog is dlg:
+                self._review_dialog = None
+        if self.pending_review is not pr:
+            return                      # the script moved on while the dialog was open
+        if dlg.choice == "submit":
+            self.finalize_vendor_order()
+        elif dlg.choice == "skip":
+            self.skip_vendor_order()
+        else:
+            self.log(f"⏸ PO {pr['po']} is still waiting — click 'Finalize With Vendor' or "
+                     "'Skip This Order' when you have decided.")
+
+    def _close_review_dialog(self) -> None:
+        dlg, self._review_dialog = self._review_dialog, None
+        if dlg is not None:
+            try:
+                dlg.choice = "later"
+                dlg.reject()
+            except Exception:
+                pass
+
+    def _clear_pending_review(self, worker=None) -> None:
+        """The review is over (answered, done by hand, or its script ended)."""
+        pr = self.pending_review
+        if pr is None or (worker is not None and pr["worker"] is not worker):
+            return
+        self.pending_review = None
+        self._set_finalize_enabled(False)
+        self._close_review_dialog()
+
+    # How long an answer may go unacknowledged before a second click re-sends
+    # it.  The script confirms every answer at once with [REVIEW_DONE].
+    REVIEW_RESEND_SECS = 4.0
+
+    def _answer_review(self, action: str) -> bool:
+        """Send 'submit <po>' / 'skip <po>' to the script holding an order for
+        review.  The review stays pending until the script confirms it
+        ([REVIEW_DONE]) — clearing it on the click meant that an answer the
+        script never saw left the order waiting with nothing able to answer it."""
+        pr = self.pending_review
+        if not pr or not pr["worker"].is_running():
+            self._clear_pending_review()
+            self.log("[INFO] No order is waiting for review right now.")
+            return False
+        now = time.time()
+        if pr.get("sent_at") and now - pr["sent_at"] < self.REVIEW_RESEND_SECS:
+            self.log(f"[INFO] PO {pr['po']}: the answer was already sent — waiting for the script to confirm it.")
+            return False
+        if pr.get("sent_at"):
+            self.log(f"[INFO] PO {pr['po']}: the script has not confirmed the first answer — sending it again.")
+        pr["sent_at"] = now
+        pr["worker"].send_line(f"{action} {pr['po']}".strip())
+        return True
+
+    def skip_vendor_order(self):
+        """Tell the waiting vendor script to leave the current order unplaced."""
+        pr = self.pending_review
+        if self._answer_review("skip"):
+            self.log(f"⏭ Told the script to skip PO {pr['po']} (it will NOT be placed).")
+
+    def _on_human_needed(self, worker, payload: str):
+        try:
+            info = json.loads(payload)
+        except Exception:
+            info = {}
+        vendor = str(info.get("vendor", "A vendor site")).title()
+        self._set_verify_enabled(True)
+        QtWidgets.QApplication.alert(self, 0)
+        try:
+            QtWidgets.QApplication.beep()
+        except Exception:
+            pass
+        self.log(f"🙋 {vendor} needs you in its browser window — do what it asks there; the run "
+                 "continues by itself (or click 'Verification Complete').")
     # --- Kill current task ---
     def kill_current_task(self):
-        cand = None
-        if self.running.pm_to_wrg and self.running.pm_to_wrg.is_running():
-            cand = self.running.pm_to_wrg
-        if cand is None:
-            for w in reversed(self.active_workers):
-                if getattr(w, "is_running", None) and w.is_running():
-                    cand = w
-                    break
-        if cand is None:
+        """Stop whatever is running AND everything queued behind it.
+
+        Killing only the running script used to look like a failed step to the
+        chain that started it — which then went on to the next vendor."""
+        running = self._running_workers()
+        chained = self._vendor_chain_active or self._pipeline_active
+        if not running and not chained:
             self.log("[INFO] No running task to kill.")
             return
-        try:
-            cand.terminate_now()
-            self.log("⛔ Current task terminated by user.")
-        except Exception as e:
-            self.log(f"[WARN] Could not terminate task: {e}")
-        if cand is self.running.pm_to_wrg:
-            self.running.pm_to_wrg = None
-        if getattr(self, 'pipeline_active', False):
-            self.pipeline_active = False
-            self.log("◆ Pipeline cancelled after manual kill. No further steps will run.")
+        self._kill_count += 1           # every chain started before this now knows it was cancelled
+        for w in running:
+            try:
+                w.terminate_now()
+                self.log(f"⛔ {w.tag or 'Task'} terminated by user.")
+            except Exception as e:
+                self.log(f"[WARN] Could not terminate {w.tag or 'the task'}: {e}")
+        self.running.pm_to_wrg = None
+        self.running.interactive = None
+        self._clear_pending_review()
+        self._set_verify_enabled(False)
+        self._set_finalize_enabled(False)
+        if chained:
+            self.log("◆ Cancelled after manual kill — no further steps will run.")
+        self._vendor_chain_active = False
+        self.pipeline_active = False    # (the setter refreshes the Run Options lock)
 
     # --- App self-updater ---
     def update_app(self):
         if not _UPDATER_AVAILABLE:
             self.log("[ERROR] app_updater.py is missing from the app folder.")
             return
-        if getattr(self, 'pipeline_active', False):
-            self.log("[INFO] Cannot update while a pipeline is running.")
+        if self._busy_reason():
+            # Any running script counts, not only a pipeline: the updater
+            # replaces the script files themselves.
+            self.log(f"[INFO] Cannot update now: {self._busy_reason()}.")
             QtWidgets.QMessageBox.warning(
                 self, "Update Blocked",
-                "Please wait for the current pipeline to finish before updating."
+                "Please wait for the current task to finish before updating."
             )
             return
+
+        # Guard: the updater compares file hashes, not versions.  Scripts on this
+        # PC that are NEWER than the published ones (installed by hand, not yet
+        # pushed) would be replaced by the older published copies.
+        marker = os.path.join(APP_DIR, UNPUBLISHED_MARKER)
+        if os.path.isfile(marker):
+            try:
+                with open(marker, "r", encoding="utf-8") as f:
+                    note = f.read().strip()
+            except Exception:
+                note = ""
+            ans = QtWidgets.QMessageBox.warning(
+                self, "Newer scripts on this PC",
+                "This PC is running script versions that have NOT been published yet.\n\n"
+                "Updating now would replace them with the older published versions.\n\n"
+                + (note + "\n\n" if note else "")
+                + "Update anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                self.log("[INFO] Update cancelled — this PC has newer, unpublished scripts.")
+                return
 
         self.btn_update_app.setEnabled(False)
         self.log("─" * 40)
@@ -1427,6 +2750,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 "PMtoARIAT.py": os.path.join(ws, "PMtoARIAT.py"),
                 "PMtoPropper.py": os.path.join(ws, "PMtoPropper.py"),
                 "GetOrderId.py": os.path.join(ws, "GetOrderId.py"),
+                "VerifyOrders.py": os.path.join(ws, "VerifyOrders.py"),
+                "CheckPMNumbers.py": os.path.join(ws, "CheckPMNumbers.py"),
                 "BroberryShop_Backorders.py": os.path.join(ws, "BroberryShop_Backorders.py"),
                 "generate_manifest.py": os.path.join(ws, "generate_manifest.py"),
             }
@@ -1436,16 +2761,104 @@ class MainWindow(QtWidgets.QMainWindow):
         p = self.paths()
         os.makedirs(p["pdfs"], exist_ok=True)
         self.drop.setTargetDir(native_path(p["pdfs"]))   # title text shows backslashes
+        if hasattr(self, "browser_mode_combo"):
+            self._load_run_options()
         self.log(f"📁 Workspace: {native_path(p['ws'])}")
+        self._mention_lost_output(p["ws"])
+        self._mention_batch_status(p["ws"])
+
+    def _batch_status(self, ws: str) -> dict:
+        """Where the batch in the sheet stands — read from the sheet and the
+        placed-orders record, never from memory, so it is right after a crash:
+        {'total', 'no_pm', 'placed', 'to_place', 'needs_check', 'line', 'next'}.
+        None when there is no batch (or nothing can be said about it)."""
+        if _runlog is None:
+            return None
+        try:
+            rows = _runlog.batch_rows(ws)
+        except Exception:
+            return None
+        if not rows:
+            return None
+        no_pm = [r for r in rows if not r["po"]]
+        placed = [r for r in rows if r["done"]]
+        check = [r for r in rows if r["po"] and not r["done"]
+                 and any(s in ("submitting", "unconfirmed") for s in r["vendors"].values())]
+        to_place = len(rows) - len(placed) - len(no_pm)
+        total = len(rows)
+        if len(placed) == total:
+            line, nxt = f"all {total} order(s) are placed with their vendors.", ""
+        elif len(no_pm) == total:
+            line = f"{total} order(s), none has a PM number yet."
+            nxt = "'Enter PM Numbers' (Individual Steps), then 'Place Orders with Vendors'"
+        else:
+            parts = [f"{len(placed)} placed"]
+            if to_place:
+                parts.append(f"{to_place} still to place" + (f" ({len(check)} of them NEED A CHECK)" if check else ""))
+            if no_pm:
+                parts.append(f"{len(no_pm)} without a PM number")
+            line = f"{total} order(s) — " + ", ".join(parts) + "."
+            nxt = ("'Enter PM Numbers' (Individual Steps), then 'Place Orders with Vendors'" if no_pm
+                   else "'Place Orders with Vendors' — orders that are already placed are skipped")
+        return {"total": total, "no_pm": len(no_pm), "placed": len(placed), "to_place": to_place,
+                "needs_check": len(check), "line": line, "next": nxt}
+
+    def _mention_batch_status(self, ws: str) -> None:
+        """Say where the current batch stands when the app opens.  After a
+        crash, a restart or a weekend nobody remembers which step was last —
+        and the answer is on disk."""
+        st = self._batch_status(ws)
+        if not st:
+            try:
+                damaged = (_runlog is not None and hasattr(_runlog, "workbook_state")
+                           and _runlog.workbook_state(ws) == "damaged")
+            except Exception:
+                damaged = False
+            if damaged:
+                self.log("[WARN] Processed_orders.xlsx is damaged and cannot be opened. Nothing is lost for orders "
+                         "that were placed; the next step you start offers to put its last good copy back.")
+            return
+        self.log(("✅ " if st["placed"] == st["total"] else "📋 ") + "Batch in the sheet: " + st["line"])
+        if st["next"]:
+            self.log(f"   To carry on: {st['next']}.")
+        if st["placed"] < st["total"]:
+            new_pdfs = self._pdf_folder_view(ws)["new_pdfs"]
+            if new_pdfs:
+                self.log(f"📥 The PDF folder also holds {len(new_pdfs)} PDF(s) that are not in the sheet yet. "
+                         "To add them: 'Run to PM', then 'New batch from the PDF folder' — the orders above "
+                         "stay in the sheet with their PM numbers.")
+
+    def _mention_lost_output(self, ws: str) -> None:
+        """A script that outlived the app (the app was closed, or crashed,
+        while it ran) wrote what it did from then on to a file in the
+        workspace.  Say so — nobody would look for that file otherwise."""
+        path = os.path.join(ws, LOST_OUTPUT_NAME)
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            return
+        if time.time() - stamp > LOST_OUTPUT_MENTION_DAYS * 86400:
+            return
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
+        self.log(f"[WARN] A script was still running when the app was closed ({when}). What it did after "
+                 f"that is in {LOST_OUTPUT_NAME} in the workspace folder. Orders it placed are recorded "
+                 "and will not be placed again.")
 
     # --- Logging helpers ---
     def log(self, msg: str):
         self.log_box.appendPlainText(msg)
         self.log_box.verticalScrollBar().setValue(self.log_box.verticalScrollBar().maximum())
+        # The console copy is a convenience; without a console (or with one
+        # that has gone away) it must never get in the way of the app.
         try:
             print(msg)
         except UnicodeEncodeError:
-            print(msg.encode("ascii", "replace").decode("ascii"))
+            try:
+                print(msg.encode("ascii", "replace").decode("ascii"))
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     # --- File ops ---
     def open_pdfs_folder(self):
@@ -1515,47 +2928,266 @@ class MainWindow(QtWidgets.QMainWindow):
             os.makedirs(dl, exist_ok=True)
             env['TSG_DOWNLOAD_DIR'] = dl
 
+        # Run options (see the Run Options box in the sidebar)
+        mode = self.browser_mode_combo.currentData() if hasattr(self, 'browser_mode_combo') else None
+        env['TSG_BROWSER_MODE'] = mode or "visible"
+        env['TSG_AUTO_SUBMIT'] = "1" if (hasattr(self, 'chk_auto_submit')
+                                         and self.chk_auto_submit.isChecked()) else "0"
+        env['TSG_DRY_RUN'] = "1" if (hasattr(self, 'chk_dry_run')
+                                     and self.chk_dry_run.isChecked()) else "0"
+        # This app names the PO on every review answer ('submit <po>'), so the
+        # scripts may ignore an untagged Enter at a review prompt — that is what
+        # a late "Verification Complete" click sends (see tsg_common.ask_review).
+        env['TSG_APP_PROTOCOL'] = "2"
+
         return env
 
     # --- Process execution helpers ---
-    def run_script(self, script_name: str, stdin_pipe: bool=False, label: str | None=None,
-                   extra_args: list[str] | None = None):
+    # --- Orders whose submit was never confirmed ("NEEDS CHECK") -------------
+    _VENDOR_OF_SCRIPT = {"PMtoWRG.py": "wrangler", "PMtoARIAT.py": "ariat", "PMtoPropper.py": "propper"}
+
+    def _ask_unconfirmed(self, vendor: str, row: dict, entry: dict):
+        """Ask what really happened to one unconfirmed order.
+        Returns ('placed', order_number) | ('retry', '') | ('later', '')."""
+        name = vendor.title()
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Question)
+        box.setWindowTitle(f"{name} order needs a check")
+        box.setText(
+            f"PO {row['po']} (client PO {row['client_po']}) was sent to {name} on "
+            f"{entry.get('when', '?')}, but no confirmation was seen.\n\n"
+            + (f"{entry.get('note')}\n\n" if entry.get("note") else "")
+            + f"Look for this PO on {name}'s site, or for its confirmation e-mail.\n\n"
+            "Was the order placed?")
+        yes = box.addButton("Yes, it was placed", QtWidgets.QMessageBox.YesRole)
+        no = box.addButton("No, place it again", QtWidgets.QMessageBox.DestructiveRole)
+        later = box.addButton("Decide later", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(later)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is yes:
+            oid, ok = QtWidgets.QInputDialog.getText(
+                self, f"{name} order number",
+                f"{name} order number for PO {row['po']} (leave empty and click OK if you do not have it):")
+            if not ok:
+                # Cancel / Esc on the number box is not "yes, placed, no number".
+                return ("later", "")
+            return ("placed", (oid or "").strip())
+        if clicked is no:
+            return ("retry", "")
+        return ("later", "")
+
+    def _settle_unconfirmed(self, vendor: str) -> None:
+        """Before a vendor run: settle orders whose submit was never confirmed.
+        The scripts never place those again on their own (that is how double
+        orders are avoided), so a person has to say what really happened."""
+        if _runlog is None:
+            return
         p = self.paths()
-        ensure_processed_orders_closed_path(p["processed"], self.log)
+        try:
+            rows = _runlog.batch_rows(p["ws"])
+        except Exception as e:
+            self.log(f"[WARN] Could not check for unconfirmed orders: {e}")
+            return
+        asked = set()
+        for row in rows:
+            if row["vendors"].get(vendor, "") not in (_runlog.STATUS_SUBMITTING, _runlog.STATUS_UNCONFIRMED):
+                continue
+            po = row["po"]
+            if po in asked:             # the same PO on two rows: one question
+                continue
+            asked.add(po)
+            try:
+                entry = _runlog.already_placed(p["ws"], po, vendor) or {}
+            except Exception as e:
+                self.log(f"[WARN] Could not read the record for PO {po}: {e}")
+                return
+            QtWidgets.QApplication.alert(self, 0)       # the question may be behind other windows
+            answer, oid = self._ask_unconfirmed(vendor, row, entry)
+            if answer == "placed":
+                if not _runlog.record_placed(p["ws"], po, vendor, oid):
+                    self.log(f"[ERROR] PO {po}: could NOT be recorded as placed (see the warning above). "
+                             "It stays marked NEEDS CHECK and is skipped on this run.")
+                    continue
+                self.log(f"✔ PO {po}: recorded as placed with {vendor.title()}"
+                         + (f" (order {oid})." if oid else " (no order number given)."))
+                if oid:
+                    try:
+                        from openpyxl import load_workbook
+                        wb = load_workbook(p["processed"])
+                        cell = wb.active.cell(row=row["row"], column=13)
+                        existing = str(cell.value).strip() if cell.value is not None else ""
+                        if oid not in existing:
+                            cell.value = f"{existing}, {oid}" if existing else oid
+                            if hasattr(_runlog, "save_workbook"):
+                                _runlog.save_workbook(wb, p["processed"])   # whole file or nothing
+                            else:
+                                wb.save(p["processed"])
+                    except Exception as e:
+                        self.log(f"[WARN] Could not write the order number to column M ({e}) — add it by hand.")
+            elif answer == "retry":
+                if _runlog.clear_entry(p["ws"], po, vendor):
+                    self.log(f"↺ PO {po}: cleared — {vendor.title()} will place it on this run.")
+                else:
+                    self.log(f"[ERROR] PO {po}: the NEEDS CHECK mark could not be removed (see the warning "
+                             "above) — it is skipped on this run.")
+            else:
+                self.log(f"… PO {po}: still marked NEEDS CHECK — it is skipped until you decide.")
+
+    # --- The same customer PO a second time ("HELD") ---------------------------
+    def _ask_repeat(self, vendor: str, cand: dict) -> str:
+        """One order whose customer PO is already with the vendor under another
+        column-G text.  Returns 'same', 'new' or 'later'."""
+        name = vendor.title()
+        earlier = cand.get("earlier") or {}
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(f"{name}: this customer PO was ordered before")
+        box.setText(
+            f"PO {cand['po']} (customer PO {cand['client_po']}) is not recorded as placed — but customer PO "
+            f"{cand['client_po']} was already sent to {name} on {earlier.get('when', '?')} as PO "
+            f"{cand['earlier_po']}"
+            + (f" (order {earlier.get('order_id')})" if earlier.get("order_id") else "") + ".\n\n"
+            "• Same order — only the PM number in column G changed. It will NOT be placed again.\n"
+            "• New order — the customer ordered again under the same PO number. It WILL be placed.\n"
+            "• Decide later — it is left out of this run.")
+        same = box.addButton("Same order — do not place", QtWidgets.QMessageBox.AcceptRole)
+        new = box.addButton("New order — place it", QtWidgets.QMessageBox.DestructiveRole)
+        later = box.addButton("Decide later", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(later)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is same:
+            return "same"
+        if clicked is new:
+            sure = QtWidgets.QMessageBox.warning(
+                self, f"Place a second {name} order?",
+                f"This sends a SECOND order for customer PO {cand['client_po']} to {name} "
+                f"(the first one went out as PO {cand['earlier_po']}).\n\nPlace it?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            return "new" if sure == QtWidgets.QMessageBox.Yes else "later"
+        return "later"
+
+    def _settle_repeats(self, vendor: str) -> None:
+        """Before a vendor run: orders the script would HOLD because their
+        customer PO is already with this vendor under another column-G text
+        (column G retyped after placing, or the same PDF processed again).
+        The script never places those on a guess; a person says which it is."""
+        if _runlog is None or not hasattr(_runlog, "repeat_candidates"):
+            return
+        ws = self.paths()["ws"]
+        try:
+            cands = _runlog.repeat_candidates(ws, vendor)
+        except Exception as e:
+            self.log(f"[WARN] Could not check for customer POs that were ordered before: {e}")
+            return
+        asked = set()
+        for cand in cands:
+            po = cand["po"]
+            if po in asked:             # the same PO on two rows: one question
+                continue
+            asked.add(po)
+            QtWidgets.QApplication.alert(self, 0)
+            answer = self._ask_repeat(vendor, cand)
+            if answer == "same":
+                try:
+                    _runlog.rekey_po(ws, cand["earlier_po"], po)
+                except Exception as e:
+                    self.log(f"[ERROR] PO {po}: could not be recorded as the same order ({e}) — "
+                             "it is held on this run.")
+                    continue
+                self.log(f"✔ PO {po}: recorded as the same order as {cand['earlier_po']} — "
+                         "it will not be placed again.")
+            elif answer == "new":
+                if _runlog.allow_repeat(ws, po, vendor,
+                                        f"confirmed in the app as a separate order from {cand['earlier_po']}"):
+                    self.log(f"↺ PO {po}: confirmed as a NEW order — {vendor.title()} will place it on this run.")
+                else:
+                    self.log(f"[ERROR] PO {po}: the decision could not be saved (see the warning above) — "
+                             "it is held on this run.")
+            else:
+                self.log(f"… PO {po}: HELD — customer PO {cand['client_po']} is already with "
+                         f"{vendor.title()} as {cand['earlier_po']}. It is left out until you decide.")
+
+    # Scripts that read or write the placed-orders record: the record is
+    # checked (and, if need be, restored from its backup copy) before they start.
+    _USES_PLACED_RECORD = {"PMtoWRG.py", "PMtoARIAT.py", "PMtoPropper.py", "GetOrderId.py",
+                           "VerifyOrders.py", "Add_PM_Nums.py"}
+
+    def run_script(self, script_name: str, stdin_pipe: bool=False, label: str | None=None,
+                   extra_args: list[str] | None = None, env_overrides: dict | None = None,
+                   alongside: bool = False):
+        """Start one script.  Returns its worker, or None when it was not started.
+
+        One script at a time: a second start is refused while another script
+        is running.  alongside=True is the one exception — the CSV rebuild that
+        a paused vendor script is waiting for.
+        env_overrides: the profile/run-option variables captured when a chain
+        started, so every step of the chain runs with the same ones."""
+        tag = label or os.path.basename(script_name)
+        if extra_args:
+            tag = f"{tag} {' '.join(extra_args)}"
+        if getattr(self, "_closing", False):
+            return None                 # the window is closing: start nothing
+        running = self._running_workers()
+        if running and (not alongside or any(w.script == script_name for w in running)):
+            self.log(f"[INFO] {tag} was not started: {running[0].tag or 'another script'} is still running. "
+                     "Wait for it to finish, or use Kill Current Task ⛔.")
+            return None
+        p = self.paths()
+        if not self._sheet_free():
+            self.log(f"[INFO] {tag} was not started.")
+            return None
         script_path = p["scripts"].get(script_name, script_name)
         if not os.path.isfile(script_path):
             self.log(f"[ERROR] Script not found: {script_path}")
             return None
-        tag = label or os.path.basename(script_path)
-        if extra_args:
-            tag = f"{tag} {' '.join(extra_args)}"
+        if script_name in self._USES_PLACED_RECORD and not self._ledger_ready():
+            self.log(f"[INFO] {tag} was not started.")
+            return None
+        if script_name in self._USES_WORKBOOK and not self._workbook_ready():
+            self.log(f"[INFO] {tag} was not started.")
+            return None
+        if script_name in self._VENDOR_OF_SCRIPT:
+            self._settle_unconfirmed(self._VENDOR_OF_SCRIPT[script_name])
+            self._settle_repeats(self._VENDOR_OF_SCRIPT[script_name])
         self.log(f"▶︎ Running {tag}…")
         env = os.environ.copy()
-        env.update(self.profile_env())
+        env.update(env_overrides if env_overrides is not None else self.profile_env())
         cmd = [PYTHON_EXE, script_path] + list(extra_args or [])
         worker = ProcWorker(cmd, cwd=p["ws"], stdin_pipe=stdin_pipe, env=env)
+        worker.tag = tag
+        worker.script = script_name
         worker.line.connect(self.log)
         # Bound-method connection → queued onto the GUI thread; the slot uses
         # self.sender() to reply to the right worker's stdin.
         worker.line.connect(self._on_script_prompt_line)
         def _done(rc):
             self.log(f"◆ {tag} exited with code {rc}")
+            self._clear_pending_review(worker)
             if worker is self.running.pm_to_wrg:
-                self._set_verify_enabled(False)
                 self.running.pm_to_wrg = None
+            if worker is self.running.interactive:
+                self.running.interactive = None
+                self._set_verify_enabled(False)
             try:
                 self.active_workers.remove(worker)
             except ValueError:
                 pass
+            self._refresh_busy_ui()
         worker.finished.connect(_done)
         self.active_workers.append(worker)
         worker.start()
+        self._refresh_busy_ui()
         return worker
 
     # --- PAD flow → wait on PM_Done.txt → Add_PM_Nums.py ---
     def run_pad_flow_sequence(self, on_complete=None):
         p = self.paths()
-        ensure_processed_orders_closed_path(p["processed"], self.log)
+        if not self._sheet_free():
+            if on_complete:
+                on_complete(1)
+            return
         baseline = file_signature(p["pm_done"])
         self.log(f"⌛ Waiting for PM update signal: {p['pm_done']}")
 
@@ -1579,19 +3211,33 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
         self.log("…Place in PM launched.")
 
-        def _wait_then_merge():
-            start = time.time()
-            while True:
-                cur = file_signature(p["pm_done"])
-                if (baseline is None and cur is not None) or (baseline is not None and cur != baseline):
-                    self.log("✅ Detected PM_Done.txt update.")
-                    break
+        # Polled from a timer on the GUI thread.  (It used to be a background
+        # thread that wrote to the log and started the next script itself —
+        # Qt objects must only be touched from the GUI thread — and "Kill
+        # Current Task" could not stop it.)
+        start = time.time()
+        kills = self._kill_count
+        timer = QtCore.QTimer(self)
+        timer.setInterval(int(PM_DONE_POLL_SECS * 1000))
+
+        def _poll():
+            if self._cancelled_since(kills):
+                timer.stop()
+                self.log("[INFO] Stopped waiting for PM_Done.txt (cancelled).")
+                if on_complete:
+                    on_complete(1)
+                return
+            cur = file_signature(p["pm_done"])
+            changed = (baseline is None and cur is not None) or (baseline is not None and cur != baseline)
+            if not changed:
                 if time.time() - start > PM_DONE_TIMEOUT_SECS:
+                    timer.stop()
                     self.log("[ERROR] Timed out waiting for PM_Done.txt to update.")
                     if on_complete:
                         on_complete(1)
-                    return
-                time.sleep(PM_DONE_POLL_SECS)
+                return
+            timer.stop()
+            self.log("✅ Detected PM_Done.txt update.")
             self.log("▶︎ Running Add_PM_Nums.py…")
             worker = self.run_script("Add_PM_Nums.py", label='Add_PM_Nums.py')
             if worker:
@@ -1602,7 +3248,8 @@ class MainWindow(QtWidgets.QMainWindow):
             elif on_complete:
                 on_complete(1)
 
-        threading.Thread(target=_wait_then_merge, daemon=True).start()
+        timer.timeout.connect(_poll)
+        timer.start()
 
     # --- Extract PDF (standalone button) ---
     def run_extract_pdf(self):
@@ -1614,73 +3261,118 @@ class MainWindow(QtWidgets.QMainWindow):
         G survive). The full pipelines (Run to PM / Run All Steps) still
         clear the workbook at their own start.
         """
-        p = self.paths()
-        ensure_processed_orders_closed_path(p["processed"], self.log)
-        self.run_script("PDFExtract.py")
+        # May run next to a paused VENDOR script (that is what it is for) — but
+        # not next to a step that is reading or writing those same CSVs.
+        others = [w for w in self._running_workers() if w.script not in self._VENDOR_OF_SCRIPT]
+        if others or (self._pipeline_active and not self._vendor_chain_active):
+            self.log(f"[INFO] Extract From PDF was not started: "
+                     f"{others[0].tag if others else 'a pipeline'} is still running.")
+            return
+        self.run_script("PDFExtract.py", alongside=True)
 
-    # --- Wrangler flow ---
-    def run_pm_to_wrg(self):
-        if self.running.pm_to_wrg is not None:
-            self.log("[INFO] PMtoWRG is already running.")
+    def run_download_xml(self):
+        """'Download XML' on its own.  The step rebuilds Processed_orders.xlsx
+        from the CSVs in the PDF folder, so ask first when the sheet already
+        holds orders (in the pipelines it has just been reset)."""
+        if self._refuse_if_busy("Download XML"):
             return None
-        worker = self.run_script("PMtoWRG.py", stdin_pipe=True, label='PMtoWRG.py')
-        if worker is not None:
-            self.running.pm_to_wrg = worker
-            self.running.interactive = worker
-            self._set_verify_enabled(True)
+        if not self._sheet_free():
+            return None
+        ws = self.paths()["ws"]
+        rows = _runlog.workbook_order_rows(ws) if _runlog is not None else -1
+        if rows != 0:
+            holds = (f"The sheet currently holds {rows} order row(s)." if rows > 0
+                     else "The current sheet cannot be read, so it is not known what it holds.")
+            dropped = []
+            if rows > 0 and _runlog is not None:
+                try:        # this step reads the CSVs only: a PDF without its CSV does not count
+                    dropped = [(r["po"] or r["client_po"]) for r in _runlog.batch_rows(ws) if not r["done"]
+                               and not os.path.isfile(os.path.join(self.paths()["pdfs"], f"{r['client_po']}.csv"))]
+                except Exception:
+                    dropped = []
+            lost = (f"   ⚠ {len(dropped)} of those are NOT placed yet: {', '.join(dropped[:6])}"
+                    f"{' …' if len(dropped) > 6 else ''}\n" if dropped else "")
+            reply = QtWidgets.QMessageBox.question(
+                self, "Rebuild Processed_orders.xlsx?",
+                "Download XML rebuilds Processed_orders.xlsx from the CSV files in the PDF folder.\n\n"
+                f"{holds}\n\n"
+                "• A copy of the current sheet is kept in the archive folder.\n"
+                "• PM numbers and vendor order numbers are carried over for every order whose CSV is "
+                "still in the PDF folder. An order that already has its PM number is not downloaded for "
+                "PM a second time.\n"
+                f"• Orders whose CSV is no longer there will NOT be in the rebuilt sheet.\n{lost}\n"
+                "Rebuild it now?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if reply != QtWidgets.QMessageBox.Yes:
+                self.log("[INFO] Download XML cancelled — the sheet was left as it is.")
+                return None
+        return self.run_script("ShoptoPM.py")
 
-            # Guidance message so users know the next step
-            self.log("🧩 Complete Wrangler login verification in the browser, then press “Verification Complete ✅”.")
-        return worker
+    # --- One vendor from its own button ---
+    def _run_one_vendor(self, what: str, script: str, attr: str, hint: str):
+        """Start one vendor script from its own button — behind the same
+        PM-number check as 'Place Orders with Vendors'.  (These buttons used to
+        go straight to the vendor: the one way an order could still leave under
+        a PM number the Broberry admin does not show for it.)
+
+        Returns the worker when the script started right away; None when it was
+        not started, or starts only after the check has run."""
+        if self._refuse_if_busy(what):
+            return None
+        if not self._sheet_free():          # one question, before the check reads the sheet
+            return None
+        env = self.profile_env()            # fixed now, like the chain does
+        kills = self._kill_count
+        started = []
+
+        def go():
+            worker = self.run_script(script, stdin_pipe=True, label=script, env_overrides=env)
+            if worker is not None:
+                setattr(self.running, attr, worker)
+                self.running.interactive = worker
+                self._set_verify_enabled(True)
+                self.log(hint)
+            started.append(worker)
+
+        if env.get("TSG_DRY_RUN") == "1":
+            go()                            # a test run sends nothing
+        else:
+            self._pm_check_gate(env, proceed=go, stop=lambda: None,
+                                cancelled=lambda: self._cancelled_since(kills))
+        return started[0] if started else None
+
+    def run_pm_to_wrg(self):
+        return self._run_one_vendor(
+            "Place with Wrangler", "PMtoWRG.py", "pm_to_wrg",
+            "🧩 Complete Wrangler login verification in the browser, then press “Verification Complete ✅”.")
 
     def run_pm_to_ariat(self):
-        if getattr(self.running, "pm_to_ariat", None) is not None and self.running.pm_to_ariat.is_running():
-            self.log("[INFO] PMtoARIAT is already running.")
-            return None
-        worker = self.run_script("PMtoARIAT.py", stdin_pipe=True, label="PMtoARIAT.py")
-        if worker is not None:
-            self.running.pm_to_ariat = worker
-            self.running.interactive = worker
-            self._set_verify_enabled(True)
-            self._set_finalize_enabled(True)
-            self.log('👢 Ariat running — review the cart in the browser, then click "Finalize With Vendor" to place it.')
-
-            def _ariat_done(rc):
-                self._set_finalize_enabled(False)
-            worker.finished.connect(_ariat_done)
-        return worker
+        return self._run_one_vendor(
+            "Place with Ariat", "PMtoARIAT.py", "pm_to_ariat",
+            '👢 Ariat running — each order stops for your review; "Finalize With Vendor" lights up '
+            'when one is ready.')
 
     def finalize_vendor_order(self):
-        """Send Enter to the running Ariat or Propper script to confirm and submit the current order."""
-        # Try Ariat first, then Propper
-        w = getattr(self.running, "pm_to_ariat", None)
-        label = "Ariat"
-        if w is None or not w.is_running():
-            w = getattr(self.running, "pm_to_propper", None)
-            label = "Propper"
-        if w is None or not w.is_running():
-            self.log("[INFO] No vendor script is currently waiting for finalization.")
-            return
-        w.send_enter()
-        self.log(f"🚀 Sent submit signal to {label} — order submission in progress...")
+        """Confirm the order a vendor script is holding for review.
+
+        When the script announced which PO it is holding ([REVIEW_READY]), the
+        reply names that PO — it cannot release any other order.  A click with
+        nothing waiting is discarded by the script, so an early or double
+        click can no longer submit the NEXT order unreviewed."""
+        # No fallback to a plain Enter when nothing is waiting for review: the
+        # scripts announce every review ([REVIEW_READY]), and a bare Enter sent
+        # "just in case" answered whatever else the script was asking — e.g. a
+        # "confirm you are human" pause — as if it had been dealt with.
+        pr = getattr(self, "pending_review", None)
+        if self._answer_review("submit"):
+            self.log(f"🚀 Submitting PO {pr['po']}…")
 
 
     def run_pm_to_propper(self):
-        if getattr(self.running, "pm_to_propper", None) is not None and self.running.pm_to_propper.is_running():
-            self.log("[INFO] PMtoPropper is already running.")
-            return None
-        worker = self.run_script("PMtoPropper.py", stdin_pipe=True, label='PMtoPropper.py')
-        if worker is not None:
-            self.running.pm_to_propper = worker
-            self.running.interactive = worker
-            self._set_verify_enabled(True)
-            self._set_finalize_enabled(True)
-            self.log('🪖 Propper running — review the cart in the browser, then click "Finalize With Vendor" to place it.')
-
-            def _propper_done(rc):
-                self._set_finalize_enabled(False)
-            worker.finished.connect(_propper_done)
-        return worker
+        return self._run_one_vendor(
+            "Place with Propper", "PMtoPropper.py", "pm_to_propper",
+            '🪖 Propper running — each order stops for your review; "Finalize With Vendor" lights up '
+            'when one is ready.')
 
     def run_orders_with_vendor(self, on_complete=None):
         """
@@ -1692,6 +3384,19 @@ class MainWindow(QtWidgets.QMainWindow):
         Each vendor script reads the FULL Excel and self-filters by Column K,
         so we no longer overwrite the file with subsets.
         """
+        if not callable(on_complete):
+            # Started from its button (Qt passes the button's 'checked' flag
+            # here): nothing else may be going on.
+            on_complete = None
+            if self._refuse_if_busy("Place Orders with Vendors"):
+                return None
+        elif self._running_workers() or self._vendor_chain_active:
+            # Started as the last step of a pipeline: only a script that is
+            # still running (or a chain already under way) stands in the way.
+            self.log("[INFO] A vendor script is already running. Finish it or Kill Current Task ⛔.")
+            on_complete(1)
+            return None
+
         try:
             from openpyxl import load_workbook
         except Exception as e:
@@ -1700,31 +3405,28 @@ class MainWindow(QtWidgets.QMainWindow):
                 on_complete(1)
             return None
 
-        # Prevent overlapping interactive runs
-        if getattr(self.running, "interactive", None) is not None and self.running.interactive.is_running():
-            self.log("[INFO] A vendor script is already running. Finish it or Kill Current Task ⛔.")
+        # One question about a damaged/missing placed-orders record, up front —
+        # not one per vendor.
+        if not self._ledger_ready():
             if on_complete:
                 on_complete(1)
             return None
 
         p = self.paths()
         processed_path = p["processed"]
-        ensure_processed_orders_closed_path(processed_path, self.log)
-
-        if not os.path.isfile(processed_path):
-            self.log(f"[ERROR] Missing Processed Orders.xlsx at: {processed_path}")
+        if not self._sheet_free():      # unsaved Excel changes: the file is not what the person sees
             if on_complete:
                 on_complete(1)
             return None
 
-        wb = load_workbook(processed_path, data_only=True)
-        ws = wb.active
-        max_row = ws.max_row
-        max_col = ws.max_column
+        # A damaged sheet: offer its last good copy before anything else.
+        if not self._workbook_ready():
+            if on_complete:
+                on_complete(1)
+            return None
 
-        VENDOR_COL = 11  # Column K
-        if max_col < VENDOR_COL:
-            self.log("[ERROR] Processed_orders.xlsx does not have Column K (vendor).")
+        if not os.path.isfile(processed_path):
+            self.log(f"[ERROR] Missing Processed Orders.xlsx at: {processed_path}")
             if on_complete:
                 on_complete(1)
             return None
@@ -1733,18 +3435,37 @@ class MainWindow(QtWidgets.QMainWindow):
         has_wrg = False
         has_ariat = False
         has_propper = False
+        VENDOR_COL = 11  # Column K
+        try:
+            wb = load_workbook(processed_path, data_only=True)
+            try:
+                ws = wb.active
+                max_row = ws.max_row
+                max_col = ws.max_column
+                for r in range(2, max_row + 1) if max_col >= VENDOR_COL else ():
+                    vend_val = ws.cell(row=r, column=VENDOR_COL).value
+                    s = (str(vend_val) if vend_val is not None else "").strip().lower()
+                    if ("wrangler" in s) or (s == "wrg") or (" wrg" in s) or ("wrg " in s):
+                        has_wrg = True
+                    if ("ariat" in s) or ("carhartt" in s):
+                        has_ariat = True
+                    if "propper" in s:
+                        has_propper = True
+            finally:
+                wb.close()
+        except Exception as e:
+            # Unreadable sheet: this used to end the click with an error and
+            # leave a pipeline "in progress" for good (every button refused).
+            self.log(f"[ERROR] Processed_orders.xlsx cannot be read ({e}). Nothing was started.")
+            if on_complete:
+                on_complete(1)
+            return None
 
-        for r in range(2, max_row + 1):
-            vend_val = ws.cell(row=r, column=VENDOR_COL).value
-            s = (str(vend_val) if vend_val is not None else "").strip().lower()
-            if ("wrangler" in s) or (s == "wrg") or (" wrg" in s) or ("wrg " in s):
-                has_wrg = True
-            if ("ariat" in s) or ("carhartt" in s):
-                has_ariat = True
-            if "propper" in s:
-                has_propper = True
-
-        wb.close()
+        if max_col < VENDOR_COL:
+            self.log("[ERROR] Processed_orders.xlsx does not have Column K (vendor).")
+            if on_complete:
+                on_complete(1)
+            return None
 
         if not has_wrg and not has_ariat and not has_propper:
             self.log("[INFO] No Wrangler, Ariat, or Propper rows found in Column K. Nothing to run.")
@@ -1766,35 +3487,86 @@ class MainWindow(QtWidgets.QMainWindow):
         # succeeding, so a crashed vendor's PDFs/CSVs survive for the re-run.
         step_results: dict[str, int] = {}
 
+        # Everything the chain depends on is fixed NOW: the profile's
+        # workspace and logins, browser mode, auto-submit and test run.  Each
+        # script used to read them when ITS turn came, so a box ticked or a
+        # profile switched while Wrangler ran changed what Propper did.
+        chain_env = self.profile_env()
+        dry_run = chain_env.get("TSG_DRY_RUN") == "1"
+        kills = self._kill_count
+        self._vendor_chain_active = True
+        self._refresh_busy_ui()
+
+        def _end_chain(rc: int):
+            self._vendor_chain_active = False
+            self._refresh_busy_ui()
+            if on_complete:
+                on_complete(rc)
+
+        def _stop_if_cancelled(not_started: str = "") -> bool:
+            """True when "Kill Current Task" was used since the chain began.
+            The chain ends here: nothing further is started and nothing is
+            archived (files of unfinished orders stay where they are)."""
+            if not self._cancelled_since(kills):
+                return False
+            self.log("⛔ Place Orders with Vendors was cancelled"
+                     + (f" — NOT started: {not_started}." if not_started else "."))
+            self.log("   Orders already placed are recorded; run it again to continue with the rest.")
+            _end_chain(1)
+            return True
+
         def _purge_if_all_clean(extra_reason: str = ""):
+            """Name kept, behaviour changed: nothing is deleted any more.
+
+            Orders whose EVERY vendor is confirmed in the placement ledger
+            get their PDF/CSV moved to the archive; anything unfinished
+            stays put.  Decided per order from the ledger — not from script
+            exit codes, which were 0 even when an order had been skipped."""
             failed = [name for name, rc in step_results.items() if rc != 0]
             if failed or extra_reason:
                 why = ", ".join(failed) if failed else extra_reason
-                self.log(f"[WARN] Keeping PDFs/CSVs — {why} did not finish cleanly (exit ≠ 0).")
-                self.log("[WARN] Fix and re-run the failed vendor(s); use 'Clear PDF Folder' once everything is placed.")
+                self.log(f"[WARN] {why} did not finish cleanly — see its summary above.")
+            if dry_run:
+                self.log("🧪 Test run — nothing was placed, so no files were archived.")
                 return
-            purge_pdfs_and_csvs(self.paths()["pdfs"], self.log)
+            self._archive_completed_orders()
 
         def run_get_order_ids_then_finish():
             """After all vendor scripts finish, run GetOrderId (Wrangler-only
             lookup — skipped when no Wrangler orders were placed), then purge
             old files ONLY if every vendor step exited cleanly."""
+            def _wrap_up(extra_reason: str = ""):
+                # Last of all: the vendors' own acknowledgment e-mails, THEN the
+                # archive step (the check can complete the record first).
+                def _finish():
+                    if _stop_if_cancelled():
+                        return
+                    _purge_if_all_clean(extra_reason=extra_reason)
+                    self.log("◆ Place Orders with Vendor complete.")
+                    _end_chain(0)
+                if _stop_if_cancelled("the vendor e-mail check"):
+                    return
+                if dry_run:
+                    _finish()
+                else:
+                    self.run_verify_orders(on_done=_finish, env_overrides=chain_env)
+
             if not has_wrg:
                 self.log("[INFO] No Wrangler orders in this batch — skipping Get Order IDs.")
-                _purge_if_all_clean()
-                self.log("◆ Place Orders with Vendor complete.")
-                if on_complete:
-                    on_complete(0)
+                _wrap_up()
+                return
+            if dry_run:
+                self.log("🧪 Test run — nothing was sent to Wrangler, so there are no Order IDs to fetch.")
+                _wrap_up()
                 return
 
             self.log("▶ Starting Get Order IDs…")
-            ensure_processed_orders_closed_path(processed_path, self.log)
-            worker = self.run_script("GetOrderId.py", stdin_pipe=True, label="GetOrderId.py")
+            worker = self.run_script("GetOrderId.py", stdin_pipe=True, label="GetOrderId.py",
+                                     env_overrides=chain_env)
             if worker is None:
                 self.log("[ERROR] GetOrderId.py did not start.")
                 _purge_if_all_clean(extra_reason="GetOrderId.py (did not start)")
-                if on_complete:
-                    on_complete(1)
+                _end_chain(1)
                 return
             self.running.interactive = worker
             self._set_verify_enabled(True)
@@ -1802,22 +3574,21 @@ class MainWindow(QtWidgets.QMainWindow):
             def _after_ids(rc):
                 self.running.interactive = None
                 self._set_verify_enabled(False)
+                if _stop_if_cancelled("the vendor e-mail check"):
+                    return
                 if rc == 0:
                     self.log("◆ Get Order IDs completed successfully.")
                 else:
                     self.log(f"◆ Get Order IDs exited with code {rc}")
-                # Clean up PDFs/CSVs only when every step finished cleanly
-                _purge_if_all_clean(extra_reason="" if rc == 0 else "GetOrderId.py")
-                self.log("◆ Place Orders with Vendor complete.")
-                if on_complete:
-                    on_complete(0)
+                _wrap_up(extra_reason="" if rc == 0 else "GetOrderId.py")
 
             worker.finished.connect(_after_ids)
 
         def run_step(i: int):
+            if _stop_if_cancelled(", ".join(name for name, _s in steps[i:])):
+                return
             if i >= len(steps):
                 self._set_verify_enabled(False)
-                self._set_finalize_enabled(False)
                 self.running.interactive = None
                 run_get_order_ids_then_finish()
                 return
@@ -1825,8 +3596,17 @@ class MainWindow(QtWidgets.QMainWindow):
             vendor_name, script_name = steps[i]
             self.log(f"▶ Starting {vendor_name}…")
 
-            worker = self.run_script(script_name, stdin_pipe=True, label=f"{script_name} ({vendor_name})")
+            worker = self.run_script(script_name, stdin_pipe=True, label=f"{script_name} ({vendor_name})",
+                                     env_overrides=chain_env)
             if worker is None:
+                step_results[vendor_name] = 1
+                if not self._ledger_usable():
+                    # Not a per-vendor problem: asking again for every vendor
+                    # would only repeat the same question.
+                    self.log("[ERROR] The placed-orders record cannot be used — stopping here. "
+                             f"NOT started: {', '.join(name for name, _s in steps[i:])}.")
+                    _end_chain(1)
+                    return
                 self.log(f"[ERROR] {script_name} did not start. Skipping {vendor_name}.")
                 run_step(i + 1)
                 return
@@ -1838,34 +3618,269 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.running.pm_to_wrg = worker
             elif script_name == "PMtoARIAT.py":
                 self.running.pm_to_ariat = worker
-                self._set_finalize_enabled(True)
             elif script_name == "PMtoPropper.py":
                 self.running.pm_to_propper = worker
-                self._set_finalize_enabled(True)
 
             def _after(rc):
                 self.running.interactive = None
                 self._set_verify_enabled(False)
-                self._set_finalize_enabled(False)
                 step_results[vendor_name] = rc
+                if _stop_if_cancelled(", ".join(name for name, _s in steps[i + 1:])):
+                    return
                 if rc == 0:
-                    self.log(f"◆ {vendor_name} exited with code {rc}")
+                    self.log(f"◆ {vendor_name} finished — "
+                             + ("every order passed the test run." if dry_run else "every order placed."))
+                elif rc == 3:
+                    self.log(f"[WARN] {vendor_name} finished, but not every order was placed — "
+                             "see its summary above. Unfinished orders keep their PDFs/CSVs.")
                 else:
-                    self.log(f"[ERROR] {vendor_name} exited with code {rc} — its PDFs/CSVs will be kept for a re-run.")
+                    self.log(f"[ERROR] {vendor_name} stopped with an error (exit code {rc}) — "
+                             "its unfinished orders keep their PDFs/CSVs for a re-run.")
                 run_step(i + 1)
 
             worker.finished.connect(_after)
 
-        run_step(0)
+        if dry_run:
+            self.log("🧪 Test run — the PM numbers are not checked against the Broberry admin (nothing is sent).")
+            run_step(0)
+        else:
+            # First of all: are the PM numbers in column G the ones the
+            # Broberry admin shows for these customer POs?
+            self._pm_check_gate(chain_env, proceed=lambda: run_step(0), stop=lambda: _end_chain(1),
+                                cancelled=lambda: _stop_if_cancelled("the vendor orders"))
         return None
 
+    # --- PM numbers against the Broberry admin (CheckPMNumbers.py) -------------
+    def _pm_mismatches(self) -> list:
+        """[(column G text, verdict)] the last PM-number check found wrong."""
+        try:
+            rows = _runlog.load_pm_check(self.paths()["ws"]).get("rows", {})
+        except Exception:
+            return []
+        return [(g, v) for g, v in rows.items() if isinstance(v, dict) and v.get("status") == "mismatch"]
+
+    def _ask_pm_mismatch(self, bad: list) -> str:
+        """The check found PM numbers the admin does not confirm.
+        Returns 'stop', 'others' (place the rest, these stay held) or 'all'."""
+        QtWidgets.QApplication.alert(self, 0)
+        shown = "\n".join(f"  • PO {g}: {v.get('detail', '')}" for g, v in bad[:10])
+        more = f"\n  … and {len(bad) - 10} more (see the log)" if len(bad) > 10 else ""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("PM numbers do not match the Broberry admin")
+        box.setText(
+            f"The PM number of {len(bad)} order(s) is not the one the Broberry admin shows for that "
+            f"customer PO:\n\n{shown}{more}\n\n"
+            "An order sent to a vendor under the wrong PM number is hard to undo.\n\n"
+            "• Stop — correct the numbers with 'Enter PM Numbers', then start again.\n"
+            "• Place the others — these orders are held, the rest are placed.\n"
+            "• They are right — place every order as the sheet says.")
+        stop = box.addButton("Stop", QtWidgets.QMessageBox.RejectRole)
+        others = box.addButton("Place the others", QtWidgets.QMessageBox.AcceptRole)
+        allb = box.addButton("They are right", QtWidgets.QMessageBox.DestructiveRole)
+        box.setDefaultButton(stop)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is others:
+            return "others"
+        if clicked is allb:
+            sure = QtWidgets.QMessageBox.warning(
+                self, "Place them under these PM numbers?",
+                f"{len(bad)} order(s) will go to the vendor under a PM number the Broberry admin does not "
+                "show for them.\n\nPlace them anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            return "all" if sure == QtWidgets.QMessageBox.Yes else "stop"
+        return "stop"
+
+    def _ask_pm_check_failed(self, why: str) -> bool:
+        """The check could not run.  True = go on without it."""
+        QtWidgets.QApplication.alert(self, 0)
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("PM numbers could not be checked")
+        box.setText(
+            "The PM numbers in column G could not be compared with the Broberry admin "
+            f"({why}).\n\nThe check catches PM numbers that are one order off before they reach a vendor.\n\n"
+            "Place the orders without it?")
+        go = box.addButton("Place without the check", QtWidgets.QMessageBox.DestructiveRole)
+        stop = box.addButton("Stop", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(stop)
+        box.exec()
+        return box.clickedButton() is go
+
+    def _pm_check_gate(self, env, proceed, stop, cancelled=None) -> None:
+        """Before orders go to a vendor: compare column G's PM numbers with
+        the Broberry admin.  proceed() starts the vendors, stop() ends the
+        chain.  The check is skipped while the sheet is exactly the one that
+        was checked last time."""
+        ws = self.paths()["ws"]
+        script = self.paths()["scripts"].get("CheckPMNumbers.py", "")
+        if _runlog is None or not hasattr(_runlog, "pm_check_is_current") or not os.path.isfile(script):
+            self.log("[INFO] CheckPMNumbers.py is not in the app folder — the PM numbers are not checked "
+                     "against the Broberry admin.")
+            proceed()
+            return
+
+        def decide():
+            bad = self._pm_mismatches()
+            if not bad:
+                proceed()
+                return
+            choice = self._ask_pm_mismatch(bad)
+            if choice == "others":
+                self.log(f"[WARN] {len(bad)} order(s) whose PM number the Broberry admin does not confirm are "
+                         "HELD; placing the others.")
+                proceed()
+            elif choice == "all":
+                try:
+                    n = _runlog.accept_pm_mismatches(ws, "accepted in the app")
+                except Exception as e:
+                    self.log(f"[ERROR] The decision could not be saved ({e}) — nothing was started.")
+                    stop()
+                    return
+                self.log(f"[WARN] {n} PM number(s) accepted although the Broberry admin shows another number.")
+                proceed()
+            else:
+                self.log("⏸ Stopped before any vendor order — correct the PM numbers (Enter PM Numbers), "
+                         "then start again.")
+                stop()
+
+        if _runlog.pm_check_is_current(ws):
+            self.log("[INFO] PM numbers: this sheet was already checked against the Broberry admin.")
+            decide()
+            return
+        self.log("▶ Checking the PM numbers against the Broberry admin…")
+        worker = self.run_script("CheckPMNumbers.py", label="CheckPMNumbers.py", env_overrides=env)
+        if worker is None:
+            if getattr(self, "_closing", False):
+                stop()
+            elif self._ask_pm_check_failed("the check did not start"):
+                self.log("[WARN] Continuing WITHOUT the PM-number check.")
+                proceed()
+            else:
+                stop()
+            return
+
+        def _after(rc):
+            if cancelled is not None and cancelled():
+                return
+            if rc in (0, 3):
+                decide()
+            elif self._ask_pm_check_failed(f"it stopped with exit code {rc} — see the log"):
+                self.log("[WARN] Continuing WITHOUT the PM-number check.")
+                proceed()
+            else:
+                self.log("⏸ Stopped before any vendor order.")
+                stop()
+
+        worker.finished.connect(_after)
+
+    def run_check_pm_numbers(self):
+        """'Check PM Numbers vs Admin' on its own."""
+        if self._refuse_if_busy("Check PM Numbers"):
+            return None
+        if not os.path.isfile(self.paths()["scripts"].get("CheckPMNumbers.py", "")):
+            self.log("[ERROR] CheckPMNumbers.py is missing from the app folder.")
+            return None
+        self.log("▶ Checking the PM numbers against the Broberry admin…")
+        worker = self.run_script("CheckPMNumbers.py", label="CheckPMNumbers.py")
+        if worker is None:
+            return None
+
+        def _after(rc):
+            if rc == 0:
+                self.log("◆ PM-number check finished — no PM number contradicts the Broberry admin.")
+            elif rc == 3:
+                bad = self._pm_mismatches()
+                self.log(f"[WARN] {len(bad)} PM number(s) do not match the Broberry admin — see the "
+                         "MISMATCH lines above. Those orders are held until column G is corrected.")
+                QtWidgets.QApplication.alert(self, 0)
+                more = f"\n\n… and {len(bad) - 8} more (see the log)." if len(bad) > 8 else ""
+                QtWidgets.QMessageBox.warning(
+                    self, "PM numbers do not match the Broberry admin",
+                    "\n".join(f"• PO {g}: {v.get('detail', '')}" for g, v in bad[:8]) + more
+                    + "\n\nThese orders will not be sent to a vendor until the PM numbers are corrected "
+                      "(Enter PM Numbers).")
+            else:
+                self.log(f"[WARN] The PM-number check could not run (exit code {rc}) — see the log.")
+
+        worker.finished.connect(_after)
+        return worker
+
+    def _ledger_usable(self) -> bool:
+        """Quiet check (no dialog): can the placed-orders record be read?"""
+        if _runlog is None:
+            return False
+        try:
+            _runlog.load_ledger(self.paths()["ws"])
+            return True
+        except Exception:
+            return False
+
+
+    def run_verify_orders(self, on_done=None, env_overrides=None):
+        """Compare the sheet's Wrangler / Propper orders with the vendors' own
+        acknowledgment e-mails (VerifyOrders.py — reads Outlook, never a vendor
+        site).  on_done() is called when it has finished, or at once when the
+        check cannot run; a problem with the check never blocks the pipeline."""
+        def _done():
+            if on_done:
+                on_done()
+
+        if on_done is None and self._refuse_if_busy("Check Orders vs Vendor E-mails"):
+            return None             # started from its own button while something else runs
+        if not os.path.isfile(self.paths()["scripts"].get("VerifyOrders.py", "")):
+            if on_done is None:
+                self.log("[ERROR] VerifyOrders.py is missing from the app folder.")
+            _done()
+            return None
+        self.log("▶ Checking the orders against the vendors' confirmation e-mails…")
+        worker = self.run_script("VerifyOrders.py", stdin_pipe=True, label="VerifyOrders.py",
+                                 env_overrides=env_overrides)
+        if worker is None:
+            _done()
+            return None
+
+        checks: list[str] = []
+
+        def _collect(line: str):
+            if line.startswith("[VERIFY] CHECK"):
+                checks.append(line.split("CHECK", 1)[1].strip())
+
+        worker.line.connect(_collect)
+
+        def _after(rc):
+            if rc == 0:
+                self.log("◆ Vendor e-mail check finished — nothing to look at.")
+            elif rc == 3:
+                self.log("[WARN] The vendor e-mail check found something to look at — see the CHECK lines above.")
+            else:
+                self.log(f"[WARN] The vendor e-mail check stopped with an error (exit code {rc}).")
+            _done()
+            if rc == 3 and checks:
+                # Easy to miss in a long log: say it once, in the operator's face.
+                more = f"\n\n… and {len(checks) - 8} more (see the log)." if len(checks) > 8 else ""
+                QtWidgets.QMessageBox.warning(
+                    self, "Orders to look at",
+                    f"The vendors' confirmation e-mails do not fully match {len(checks)} order(s):\n\n"
+                    + "\n\n".join("• " + c for c in checks[:8]) + more)
+
+        worker.finished.connect(_after)
+        return worker
 
     def run_get_order_ids(self):
-        """Run GetOrderId.py with stdin piping for CAPTCHA verification."""
-        ensure_processed_orders_closed_path(self.paths()["processed"], self.log)
+        """Run GetOrderId.py with stdin piping for CAPTCHA verification.
+
+        From its own button it also looks for Wrangler orders the record knows
+        nothing about (--all), e.g. one that was placed by hand on the site."""
+        if self._refuse_if_busy("Get Order IDs"):
+            return
+        if not self._sheet_free():
+            return
         self.log("▶ Starting Get Order IDs...")
-        
-        worker = self.run_script("GetOrderId.py", stdin_pipe=True, label="GetOrderId.py")
+
+        worker = self.run_script("GetOrderId.py", stdin_pipe=True, label="GetOrderId.py",
+                                 extra_args=["--all"])
         if worker is None:
             self.log("[ERROR] GetOrderId.py did not start.")
             return
@@ -1905,14 +3920,31 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # --- Interactive script prompts (e.g. missing address CSV) ---
     def _on_script_prompt_line(self, line: str):
-        """Watch script output for prompt markers that need a user decision."""
-        m = re.match(r"^\[ADDRESS_MISSING\]\s*(.*)$", line.strip())
-        if not m:
+        """Watch script output for markers that need the user."""
+        text = line.strip()
+        if not text.startswith("["):
             return
         worker = self.sender()
         if not isinstance(worker, ProcWorker):
             return
-        self._prompt_missing_address(worker, m.group(1).strip())
+        m = re.match(r"^\[ADDRESS_MISSING\]\s*(.*)$", text)
+        if m:
+            self._prompt_missing_address(worker, m.group(1).strip())
+            return
+        m = re.match(r"^\[REVIEW_READY\]\s*(.*)$", text)
+        if m:
+            self._on_review_ready(worker, m.group(1).strip())
+            return
+        m = re.match(r"^\[REVIEW_DONE\]\s*(.*)$", text)
+        if m:
+            pr = getattr(self, "pending_review", None)
+            if pr and pr["worker"] is worker and pr["po"] == m.group(1).strip():
+                self._clear_pending_review(worker)
+            return
+        m = re.match(r"^\[HUMAN_NEEDED\]\s*(.*)$", text)
+        if m:
+            self._on_human_needed(worker, m.group(1).strip())
+            return
 
     def _prompt_missing_address(self, worker: ProcWorker, client_po: str):
         """Popup for a paused vendor script that found no address CSV for an order.
@@ -1985,7 +4017,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Try Again → rebuild the CSVs from the PDFs, then retry automatically.
         self.log(f"🔄 Rebuilding CSVs from PDFs, then retrying Client PO {po_label}…")
         extract_worker = self.run_script(
-            "PDFExtract.py", label="PDFExtract.py (rebuild CSVs)"
+            "PDFExtract.py", label="PDFExtract.py (rebuild CSVs)", alongside=True
         )
         if extract_worker is None:
             # Could not start extraction — fall back to a plain retry so the
@@ -2004,13 +4036,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # --- Back-Orders + PM numbers pipeline ---
     def run_backorders_then_pm(self, extra_args: list[str] | None = None):
-        if getattr(self, 'pipeline_active', False):
-            self.log("[INFO] Another pipeline is already in progress.")
+        if self._refuse_if_busy("Place Back-Orders"):
+            return
+        if not self._sheet_free():
             return
         self.pipeline_active = True
-        ensure_processed_orders_closed_path(self.paths()["processed"], self.log)
+        kills = self._kill_count
         mode_tag = " (--prefer-sooner)" if extra_args and "--prefer-sooner" in extra_args else ""
         self.log(f"▶ Place Back-Orders{mode_tag} starting…")
+
+        def cancelled() -> bool:
+            return self._cancelled_since(kills)
 
         def halt(step_name: str, rc: int):
             self.pipeline_active = False
@@ -2034,7 +4070,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log("▶︎ Running Add_PM_Nums.py…")
             w = self.run_script("Add_PM_Nums.py", label="Add_PM_Nums.py")
             if w:
-                w.finished.connect(lambda rc: end() if rc == 0 else halt("Add_PM_Nums.py", rc))
+                w.finished.connect(lambda rc: None if cancelled() else
+                                   (end() if rc == 0 else halt("Add_PM_Nums.py", rc)))
             else:
                 halt("Add_PM_Nums.py", 1)
 
@@ -2045,20 +4082,198 @@ class MainWindow(QtWidgets.QMainWindow):
                 extra_args=extra_args,
             )
             if w:
-                w.finished.connect(lambda rc: after_backorders() if rc == 0 else halt("BroberryShop_Backorders.py", rc))
+                w.finished.connect(lambda rc: None if cancelled() else
+                                   (after_backorders() if rc == 0 else halt("BroberryShop_Backorders.py", rc)))
             else:
                 halt("BroberryShop_Backorders.py", 1)
 
         start_backorders()
 
+    # --- A step that ran, but not for every order (exit code 3) ----------------
+    @staticmethod
+    def _collect_problem_lines(worker) -> list:
+        """The '    - PO 316567: why' (or '    - PDF name.pdf: why') lines of a
+        script's own summary, as they arrive."""
+        found: list[str] = []
+
+        def _grab(line: str):
+            m = re.match(r"^\s+-\s+((?:PO|PDF)\s.+)$", line)
+            if m and m.group(1) not in found:
+                found.append(m.group(1).strip())
+
+        worker.line.connect(_grab)
+        return found
+
+    def _incomplete_step_choice(self, step: str, problems: list, retry_note: str, continue_note: str) -> str:
+        """A pipeline step finished, but some orders did not go through.
+        Returns 'retry', 'continue' or 'stop'.  (Halting was the only outcome
+        before — one order the shop could not take stranded the whole batch at
+        that step, to be finished button by button.)"""
+        QtWidgets.QApplication.alert(self, 0)
+        shown = "\n".join("  • " + p for p in problems[:10]) or "  (see the step's summary in the log)"
+        more = f"\n  … and {len(problems) - 10} more" if len(problems) > 10 else ""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(f"{step}: not every order went through")
+        box.setText(
+            f"{step} finished, but {len(problems) or 'some'} order(s) did not go through:\n\n"
+            f"{shown}{more}\n\n"
+            f"• Run the step again — {retry_note}\n"
+            f"• Continue without them — {continue_note}\n"
+            "• Stop here — nothing further runs; carry on later with the buttons under Individual Steps.")
+        retry = box.addButton("Run the step again", QtWidgets.QMessageBox.AcceptRole)
+        go_on = box.addButton("Continue without them", QtWidgets.QMessageBox.DestructiveRole)
+        stop = box.addButton("Stop here", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(stop)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is retry:
+            return "retry"
+        if clicked is go_on:
+            return "continue"
+        return "stop"
+
+    def _extract_shop_download(self, halt, then) -> None:
+        """The first three pipeline steps — reset the sheet, Extract From PDF,
+        Place in Broberry Shop, Download XML — shared by 'Run to PM' and 'Run
+        All Steps'.  halt(step, rc) ends the pipeline; then() runs after the
+        download.  Nothing here continues once Kill Current Task was used."""
+        kills = self._kill_count
+
+        def cancelled() -> bool:
+            return self._cancelled_since(kills)
+
+        def start_extract():
+            # Reset — unless the sheet holds orders this batch reads again and
+            # that already have their PM number (see start_new_batch_sheet).
+            if not start_new_batch_sheet(self.paths()["ws"], self.log):
+                halt("Resetting Processed_orders.xlsx", 1)
+                return
+            run_extract()
+
+        def run_extract():
+            w = self.run_script("PDFExtract.py")
+            if not w:
+                halt("PDFExtract.py", 1)
+                return
+            problems = self._collect_problem_lines(w)
+
+            def _after(rc):
+                if cancelled():
+                    return
+                if rc == 0:
+                    start_broberry()
+                    return
+                if rc == 3:
+                    # Some PDFs did not become an order.  That used to pass
+                    # without a word: the order was simply not in the batch.
+                    choice = self._incomplete_step_choice(
+                        "Extract From PDF", problems,
+                        "every PDF in the folder is read again (fix or remove the ones listed first).",
+                        "those PDFs are NOT part of this batch: no shop order and no row in the sheet for them.")
+                    if choice == "retry":
+                        run_extract()
+                        return
+                    if choice == "continue":
+                        self.log("[WARN] Continuing without the PDFs that could not be read — see the summary above.")
+                        start_broberry()
+                        return
+                halt("PDFExtract.py", rc)
+
+            w.finished.connect(_after)
+
+        def start_broberry():
+            w = self.run_script("BroberryShop.py")
+            if not w:
+                halt("BroberryShop.py", 1)
+                return
+            problems = self._collect_problem_lines(w)
+
+            def _after(rc):
+                if cancelled():
+                    return
+                if rc == 0:
+                    start_download()
+                    return
+                if rc == 3:
+                    choice = self._incomplete_step_choice(
+                        "Place in Broberry Shop", problems,
+                        "orders that are already in the shop are skipped, only the others are tried again.",
+                        "they will be missing from the sheet (the download cannot find an order that "
+                        "is not in the shop).")
+                    if choice == "retry":
+                        start_broberry()
+                        return
+                    if choice == "continue":
+                        self.log("[WARN] Continuing without the shop orders that failed — see the summary above.")
+                        start_download()
+                        return
+                halt("BroberryShop.py", rc)
+
+            w.finished.connect(_after)
+
+        def start_download():
+            w = self.run_script("ShoptoPM.py")
+            if not w:
+                halt("ShoptoPM.py", 1)
+                return
+            problems = self._collect_problem_lines(w)
+
+            def _after(rc):
+                if cancelled():
+                    return
+                if rc == 0:
+                    then()
+                    return
+                if rc == 3:
+                    choice = self._incomplete_step_choice(
+                        "Download XML", problems,
+                        "every order's files are downloaded again and the sheet is rebuilt.",
+                        "they are NOT in the sheet; PM numbers are then entered only for the orders that are.")
+                    if choice == "retry":
+                        start_download()
+                        return
+                    if choice == "continue":
+                        self.log("[WARN] Continuing without the orders that could not be downloaded — "
+                                 "they are not in the sheet.")
+                        then()
+                        return
+                halt("ShoptoPM.py", rc)
+
+            w.finished.connect(_after)
+
+        start_extract()
+
     # --- Run All Steps (pipeline) ---
 
+    def _continue_as_pipeline(self, name: str, then_vendors: bool) -> None:
+        """'Continue this batch' from a pipeline button."""
+        self.pipeline_active = True
+        kills = self._kill_count
+
+        def _done(rc):
+            if self._cancelled_since(kills):
+                return                      # Kill already said so and reset the pipeline
+            self.pipeline_active = False
+            self.log(f"◆ {name}: the batch was continued." if rc == 0 else
+                     f"⏸ {name}: the batch is not finished yet — see above. Click the button again to carry on.")
+
+        self.continue_batch(then_vendors, on_done=_done)
+
     def run_all_steps(self):
-        if getattr(self, 'pipeline_active', False):
-            self.log("[INFO] Run All Steps is already in progress.")
+        if self._refuse_if_busy("Run All Steps"):
+            return
+        if not self._sheet_free():          # before the batch is judged from the file
+            return
+        choice = self._batch_decision()
+        if choice == "continue":
+            self._continue_as_pipeline("Run All Steps", then_vendors=True)
+            return
+        if choice != "new":
+            self.log("[INFO] New batch cancelled — the current batch was left as it is.")
             return
         self.pipeline_active = True
-        ensure_processed_orders_closed_path(self.paths()["processed"], self.log)
+        kills = self._kill_count
         self.log("▶ Run All Steps starting…")
 
         def halt_pipeline(step_name: str, rc: int):
@@ -2070,41 +4285,33 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pipeline_active = False
             self.log("◆ Run All Steps complete.")
 
-        def start_extract():
-            clear_processed_orders(self.paths()["ws"], self.log)
-            w = self.run_script("PDFExtract.py")
-            if w:
-                w.finished.connect(lambda rc: start_broberry() if rc == 0 else halt_pipeline("PDFExtract.py", rc))
-            else:
-                halt_pipeline("PDFExtract.py", 1)
-
-        def start_broberry():
-            w = self.run_script("BroberryShop.py")
-            if w:
-                w.finished.connect(lambda rc: start_download() if rc == 0 else halt_pipeline("BroberryShop.py", rc))
-            else:
-                halt_pipeline("BroberryShop.py", 1)
-
-        def start_download():
-            w = self.run_script("ShoptoPM.py")
-            if w:
-                w.finished.connect(lambda rc: start_pm() if rc == 0 else halt_pipeline("ShoptoPM.py", rc))
-            else:
-                halt_pipeline("ShoptoPM.py", 1)
-
         def start_pm():
-            self.run_pad_flow_sequence(on_complete=lambda rc: start_wrg() if rc == 0 else halt_pipeline("Place in PM", rc))
+            self.run_pad_flow_sequence(
+                on_complete=lambda rc: None if self._cancelled_since(kills) else
+                (start_wrg() if rc == 0 else halt_pipeline("Place in PM", rc)))
 
         def start_wrg():
             self.log("▶ Starting vendor order placement…")
-            self.run_orders_with_vendor(on_complete=lambda rc: end_pipeline())
 
-        start_extract()
+            def _after_vendors(rc):
+                if self._cancelled_since(kills):
+                    return              # Kill already said so and reset the pipeline
+                if rc == 0:
+                    end_pipeline()
+                else:                   # the vendor step could not run to its end
+                    halt_pipeline("Place Orders with Vendors", rc)
+
+            self.run_orders_with_vendor(on_complete=_after_vendors)
+
+        self._extract_shop_download(halt_pipeline, start_pm)
 
     # --- Enter PM numbers standalone (dialog + merge) ---
     def enter_pm_numbers_manual(self):
         """Open the PM numbers dialog, write to PMNum.xlsx, and run Add_PM_Nums.py."""
-        ensure_processed_orders_closed_path(self.paths()["processed"], self.log)
+        if self._refuse_if_busy("Enter PM Numbers"):
+            return
+        if not self._sheet_free():
+            return
         nums = self.prompt_pm_numbers()
         if not nums:
             return
@@ -2114,8 +4321,48 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_script("Add_PM_Nums.py", label="Add_PM_Nums.py")
 
     # --- Manual PM numbers flow (Run to PM) ---
+    def _sheet_pm_rows(self) -> tuple:
+        """(client POs, PM numbers those rows already have) of the sheet, top to
+        bottom, up to the first blank client PO — exactly the rows
+        Add_PM_Nums.py pairs the PM numbers with.  A row's PM number is taken
+        from column G only when that reads '<PM number>-<this client PO>'."""
+        def text(v):
+            if v is None:
+                return ""
+            return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v).strip()
+
+        try:
+            from openpyxl import load_workbook
+            wb = load_workbook(self.paths()["processed"], data_only=True, read_only=True)
+            try:
+                pos, known = [], []
+                for row in wb.active.iter_rows(min_row=2, max_col=7, values_only=True):
+                    cells = list(row) + [None] * 7
+                    cpo = text(cells[3])
+                    if not cpo:
+                        break
+                    g, tail = text(cells[6]), "-" + cpo
+                    pos.append(cpo)
+                    known.append(g[:-len(tail)] if g.endswith(tail) and len(g) > len(tail) else "")
+                return pos, known
+            finally:
+                wb.close()
+        except Exception as e:
+            self.log(f"[WARN] Could not read the client POs from Processed_orders.xlsx ({e}) — "
+                     "the PM number list cannot be checked against the sheet.")
+            return [], []
+
+    def _sheet_client_pos(self) -> list:
+        """Client POs (column D) of the sheet, top to bottom, up to the first blank."""
+        return self._sheet_pm_rows()[0]
+
     def prompt_pm_numbers(self):
-        dlg = PMNumberEntryDialog(self)
+        pos, known = self._sheet_pm_rows()
+        have = sum(1 for k in known if k)
+        if have:
+            self.log(f"ℹ {have} of the {len(pos)} order(s) already have a PM number in the sheet — the box shows "
+                     "it when that order comes up: press Enter to keep it, or type over it to change it.")
+        dlg = PMNumberEntryDialog(self, client_pos=pos, known=known)
         if dlg.exec() == QtWidgets.QDialog.Accepted:
             nums = dlg.values()
             if not nums:
@@ -2139,7 +4386,10 @@ class MainWindow(QtWidgets.QMainWindow):
             ws.title = "Sheet1"
             for i, val in enumerate(numbers, start=1):
                 ws.cell(row=i, column=1, value=val)
-            wb.save(p["pmnum"])
+            if _runlog is not None and hasattr(_runlog, "save_workbook"):
+                _runlog.save_workbook(wb, p["pmnum"], backup=False)     # whole file or nothing
+            else:
+                wb.save(p["pmnum"])
             self.log(f"💾 Wrote {len(numbers)} PM number(s) to {p['pmnum']}")
             return True
         except Exception as e:
@@ -2147,11 +4397,19 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
 
     def run_to_pm_manual(self):
-        if getattr(self, 'pipeline_active', False):
-            self.log("[INFO] Another pipeline is in progress.")
+        if self._refuse_if_busy("Run to PM"):
+            return
+        if not self._sheet_free():          # before the batch is judged from the file
+            return
+        choice = self._batch_decision()
+        if choice == "continue":
+            self._continue_as_pipeline("Run to PM", then_vendors=False)
+            return
+        if choice != "new":
+            self.log("[INFO] New batch cancelled — the current batch was left as it is.")
             return
         self.pipeline_active = True
-        ensure_processed_orders_closed_path(self.paths()["processed"], self.log)
+        kills = self._kill_count
         self.log("▶ Run to PM (manual) starting…")
 
         def halt_pipeline(step_name: str, rc: int):
@@ -2163,47 +4421,52 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pipeline_active = False
             self.log("◆ Run to PM (manual) complete.")
 
-        def start_extract():
-            clear_processed_orders(self.paths()["ws"], self.log)
-            w = self.run_script("PDFExtract.py")
-            if w:
-                w.finished.connect(lambda rc: start_broberry() if rc == 0 else halt_pipeline("PDFExtract.py", rc))
-            else:
-                halt_pipeline("PDFExtract.py", 1)
-
-        def start_broberry():
-            w = self.run_script("BroberryShop.py")
-            if w:
-                w.finished.connect(lambda rc: start_download() if rc == 0 else halt_pipeline("BroberryShop.py", rc))
-            else:
-                halt_pipeline("BroberryShop.py", 1)
-
-        def start_download():
-            w = self.run_script("ShoptoPM.py")
-            if w:
-                w.finished.connect(lambda rc: after_download() if rc == 0 else halt_pipeline("ShoptoPM.py", rc))
-            else:
-                halt_pipeline("ShoptoPM.py", 1)
-
         def after_download():
             nums = self.prompt_pm_numbers()
             if not nums:
-                self.log("[INFO] No PM numbers entered; aborting manual merge.")
+                self.log("[INFO] No PM numbers entered; aborting manual merge. "
+                         "(Use 'Enter PM Numbers' under Individual Steps when you have them.)")
                 end_pipeline(); return
             if not self.write_pm_numbers_excel(nums):
                 end_pipeline(); return
             self.log("▶︎ Running Add_PM_Nums.py…")
             w = self.run_script("Add_PM_Nums.py", label='Add_PM_Nums.py')
             if w:
-                w.finished.connect(lambda rc: end_pipeline() if rc == 0 else halt_pipeline("Add_PM_Nums.py", rc))
+                w.finished.connect(lambda rc: None if self._cancelled_since(kills) else
+                                   (end_pipeline() if rc == 0 else halt_pipeline("Add_PM_Nums.py", rc)))
             else:
                 halt_pipeline("Add_PM_Nums.py", 1)
 
-        start_extract()
+        self._extract_shop_download(halt_pipeline, after_download)
 
     # --- Clear PDF folder ---
     def clear_pdf_folder(self):
-        purge_pdfs_and_csvs(self.paths()["pdfs"], self.log)
+        # Mid-run this pulled the address CSVs out from under the vendor script
+        # (and the PDFs out from under the extract step).
+        if self._refuse_if_busy("Clear PDF Folder"):
+            return
+        # Orders that are not placed yet still need their files: the vendor
+        # step reads every order's ship-to address from its CSV.
+        p = self.paths()
+        st = self._batch_status(p["ws"])
+        try:
+            has_files = any(n.lower().endswith((".pdf", ".csv")) for n in os.listdir(p["pdfs"]))
+        except OSError:
+            has_files = False
+        if has_files and st and st["placed"] < st["total"]:
+            reply = QtWidgets.QMessageBox.warning(
+                self, "Orders in the sheet are not placed yet",
+                f"{st['total'] - st['placed']} order(s) in the sheet are not placed with their vendor yet:\n\n"
+                f"  {st['line']}\n\n"
+                "Their PDF and CSV files are still needed — the vendor step reads each order's ship-to "
+                "address from its CSV.\n\n"
+                "Move every file out of the PDF folder anyway? (They go to the archive folder; nothing is "
+                "deleted.)",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if reply != QtWidgets.QMessageBox.Yes:
+                self.log("[INFO] Clear PDF Folder cancelled — the files were left where they are.")
+                return
+        archive_all_pdfs(p["ws"], self.log)
 
     def run_generate_manifest(self):
         self.log("▶ Running generate_manifest.py…")
@@ -2211,17 +4474,91 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # --- Graceful shutdown ---
     def closeEvent(self, event):
+        running = self._running_workers()
+        if running:
+            names = ", ".join(w.tag or "a script" for w in running)
+            reply = QtWidgets.QMessageBox.warning(
+                self, "Scripts are still running",
+                f"Still running: {names}\n\n"
+                "Closing the app stops it. An order that is being submitted at this very moment may or "
+                "may not go through — it would be marked NEEDS CHECK for the next run.\n\n"
+                "Close anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if reply != QtWidgets.QMessageBox.Yes:
+                event.ignore()
+                return
+        # From here on nothing may start: the scripts being stopped report
+        # "finished" to chains that would otherwise launch their next step
+        # while the window is going away.
+        self._closing = True
+        self._kill_count += 1
+        self._vendor_chain_active = False
+        self._pipeline_active = False
         try:
-            if self.running.pm_to_wrg and self.running.pm_to_wrg.proc:
-                self.running.pm_to_wrg.proc.terminate()
+            for w in running:
+                w.terminate_now()
         except Exception:
             pass
         return super().closeEvent(event)
 
 # --- Entry point --------------------------------------------------------------
+_APP_LOCK = None        # the open handle IS the lock; Windows drops it when the app ends, however it ends
+
+
+def hold_app_lock(folder: str = None, wait: float = 4.0) -> bool:
+    """Take 'TSG Automate is open' for this process.  False when another
+    window of this app has it and keeps it for `wait` seconds (the app that
+    restarts itself after an update is gone well within that).  True as well
+    when the lock file cannot be created at all — a read-only folder must not
+    keep the app shut."""
+    global _APP_LOCK
+    if _APP_LOCK is not None:
+        return True
+    try:
+        fh = open(os.path.join(folder or APP_DIR, ".tsg_app.lock"), "a+b")
+    except OSError:
+        return True
+    end = time.time() + max(0.0, wait)
+    while True:
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:                                   # pragma: no cover
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() >= end:
+                fh.close()
+                return False
+            time.sleep(0.2)
+    _APP_LOCK = fh
+    return True
+
+
+def may_open_window(folder: str = None, wait: float = 4.0) -> bool:
+    """False when another window of this app is already open and the person
+    does not insist on a second one.  Two windows on one folder each believe
+    nothing is running, and one of them resetting the sheet pulls it out from
+    under the other's run."""
+    if hold_app_lock(folder, wait):
+        return True
+    reply = QtWidgets.QMessageBox.warning(
+        None, "TSG Automate is already open",
+        "TSG Automate is already open in another window.\n\n"
+        "Use that window. Two windows working on the same orders can mix a batch up.\n\n"
+        "Open a second window anyway?",
+        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+    return reply == QtWidgets.QMessageBox.Yes
+
+
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setStyleSheet(DARK_STYLESHEET)
+    if not may_open_window():
+        sys.exit(0)
     w = MainWindow()
     w.show()
     sys.exit(app.exec())
