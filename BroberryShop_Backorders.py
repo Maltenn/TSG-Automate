@@ -58,6 +58,9 @@ ADDRESS_URL = "https://shop.broberry.com/shop/order/address"
 
 SKIPPED_ORDERS_PATH = os.path.join(SCRIPT_DIR, "skipped_orders.xlsx")
 
+# "sizes" = each product page's size columns as the shop showed them on
+# 2026-12-07 — for reference only.  Whether a size can be ordered is read from
+# the page's own header (see _locate_qty_input_and_context), not from this list.
 PRODUCT_MAP = {
     "3W045CH": {
         "url": "https://shop.broberry.com/shop/product/1462529",
@@ -71,27 +74,27 @@ PRODUCT_MAP = {
     },
     "3W060BR": {
         "url": "https://shop.broberry.com/shop/product/1462875",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62],
+        "sizes": [29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66],
         "mode": "grid",
     },
     "10FR13MWZ": {
         "url": "https://shop.broberry.com/shop/product/1444629",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54],
         "mode": "auto",
     },
     "10FR13MMS": {
         "url": "https://shop.broberry.com/shop/product/1444608",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42],
         "mode": "auto",
     },
     "10FR47MLW": {
         "url": "https://shop.broberry.com/shop/product/1445120",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 50, 52, 54],
         "mode": "auto",
     },
     "F52944X250": {
         "url": "https://shop.broberry.com/shop/product/1095437",
-        "sizes": [30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56],
+        "sizes": [28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56],
         "mode": "auto",
     },
     "F52594X250": {
@@ -101,7 +104,7 @@ PRODUCT_MAP = {
     },
     "10030232": {
         "url": "https://shop.broberry.com/shop/product/1083190",
-        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50],
         "mode": "auto",
     },
 }
@@ -288,7 +291,6 @@ def login(driver, email, password):
 
 # ─── SKU / QTY HELPERS ────────────────────────────────────────────────────────
 def _locate_qty_input_and_context(driver, sku, waist, inseam):
-    sizes = PRODUCT_MAP[sku].get("sizes", [])
     mode  = PRODUCT_MAP[sku].get("mode", "auto")
 
     try:
@@ -313,18 +315,24 @@ def _locate_qty_input_and_context(driver, sku, waist, inseam):
             f".//*[self::th or self::td][normalize-space()='{w}' and not(.//input)]",
         ]
         for xp in xpaths:
-            els = table.find_elements(By.XPATH, xp)
-            if not els:
-                continue
-            el = els[0]
-            return len(el.find_elements(By.XPATH, "preceding-sibling::*[self::th or self::td]")) + 1
+            for el in table.find_elements(By.XPATH, xp):
+                # (2026-12-07) A row's own label — the inseam / length in the first,
+                # sticky column — is not a column header.  A waist the header does
+                # not have but an INSEAM row does (37 on F52944X250) used to come
+                # back from here as "column 1".
+                if "sticky" in (el.get_attribute("class") or ""):
+                    continue
+                return len(el.find_elements(By.XPATH, "preceding-sibling::*[self::th or self::td]")) + 1
         return None
 
     def try_grid():
         if inseam_i is None:
             return None
-        if sizes and waist_i not in sizes:
-            return None
+        # (2026-12-07) The page's own header decides whether a waist is offered.
+        # PRODUCT_MAP's "sizes" used to veto here before the page was looked at
+        # (10030232 46x32, PO 317026: the shop had added 46, 48 and 50), and a
+        # waist the header did not show was looked up by its POSITION in that
+        # list — another size's column as soon as list and page differ.
 
         header_td = driver.find_element(
             By.XPATH,
@@ -335,11 +343,8 @@ def _locate_qty_input_and_context(driver, sku, waist, inseam):
         table = header_td.find_element(By.XPATH, "ancestor::table[1]")
         col_idx = _col_index_for_waist(table, waist_i)
 
-        if col_idx is None and sizes:
-            col_idx = sizes.index(waist_i) + 2
-
         if col_idx is None:
-            return None
+            return None     # no such waist in the table's header: never a guess by position
 
         row_cells = row.find_elements(By.XPATH, "./*[self::td or self::th]")
         if col_idx < 1 or col_idx > len(row_cells):
@@ -388,14 +393,8 @@ def _locate_qty_input_and_context(driver, sku, waist, inseam):
         table = header_td.find_element(By.XPATH, "ancestor::table[1]")
         col_idx = _col_index_for_waist(table, waist_i)
 
-        if col_idx is None and sizes:
-            try:
-                col_idx = sizes.index(waist_i) + 2  # +1 sticky label + 1-based
-            except ValueError:
-                return None
-
         if col_idx is None:
-            return None
+            return None     # no such size in the table's header: never a guess by position
 
         row_cells = row.find_elements(By.XPATH, "./*[self::td or self::th]")
         if col_idx < 1 or col_idx > len(row_cells):
@@ -445,6 +444,15 @@ def _locate_qty_input_and_context(driver, sku, waist, inseam):
         raise
     except Exception:
         pass
+
+    # Row tables only: on a waist x inseam grid (sticky row headers) a row whose
+    # LABEL equals the wanted waist is an inseam row, and its first quantity box
+    # another size altogether.
+    try:
+        if driver.find_elements(By.XPATH, "//td[contains(@class,'sticky')]"):
+            return None
+    except Exception:
+        return None
 
     try:
         return try_row()

@@ -20,12 +20,12 @@
     {
       "name": "BroberryShop.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/BroberryShop.py",
-      "sha256": "ff40867f709e4f4af3e53d3de16bcd021ab321472003c2eba80eba5bb7bea61e"
+      "sha256": "a3f3fb177b55c74ef31ea9179dcaeda0bc85cf84b7b5558806b1f6639a1a4859"
     },
     {
       "name": "BroberryShop_Backorders.py",
       "url": "https://raw.githubusercontent.com/Maltenn/TSG-Automate/main/BroberryShop_Backorders.py",
-      "sha256": "ef367cfe5898c9e43bb4abdedd3ab708b44bbdff3f438d2673a4ff4da6c11709"
+      "sha256": "ebf31496f14c8b98eaefde4f8bee9a1818b0d3c0bc252f190f24b73b2327fec9"
     },
     {
       "name": "ShoptoPM.py",

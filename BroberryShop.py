@@ -136,6 +136,11 @@ ORDER_HISTORY_URL = "https://shop.broberry.com/account/order-history"
 SUMMARY_URL = "https://shop.broberry.com/shop/order/summary"
 ADDRESS_URL = "https://shop.broberry.com/shop/order/address"
 
+# "sizes" = the size columns of each product page as the shop showed them on
+# 2026-12-07.  The list does NOT decide what can be ordered: the page's own
+# size table does (see _locate_qty_input_and_context).  It is only used to
+# recognise that table once the page has loaded (size_grid_loaded), so a size
+# the shop adds later needs no change here.
 PRODUCT_MAP = {
     "3W045CH": {
         "url": "https://shop.broberry.com/shop/product/1462529",
@@ -149,27 +154,27 @@ PRODUCT_MAP = {
     },
     "3W060BR": {
         "url": "https://shop.broberry.com/shop/product/1462875",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62],
+        "sizes": [29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66],
         "mode": "grid",
     },
     "10FR13MWZ": {
         "url": "https://shop.broberry.com/shop/product/1444629",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54],
         "mode": "auto",
     },
     "10FR13MMS": {
         "url": "https://shop.broberry.com/shop/product/1444608",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42],
         "mode": "auto",
     },
     "10FR47MLW": {
         "url": "https://shop.broberry.com/shop/product/1445120",
-        "sizes": [30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 50, 52, 54],
         "mode": "auto",
     },
     "F52944X250": {
         "url": "https://shop.broberry.com/shop/product/1095437",
-        "sizes": [30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56],
+        "sizes": [28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56],
         "mode": "auto",
     },
     "F52594X250": {
@@ -179,7 +184,7 @@ PRODUCT_MAP = {
     },
     "10030232": {
         "url": "https://shop.broberry.com/shop/product/1083190",
-        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44],
+        "sizes": [28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42, 44, 46, 48, 50],
         "mode": "auto",
     },
 }
@@ -414,15 +419,135 @@ def log_skipped_order(po_number, reason):
 
 # ─── PRODUCT / SUMMARY HELPERS ──────────────────────────────────────────────────
 
-def _locate_qty_input_and_context(driver, sku, waist, inseam):
-    """Locate the qty input for a given SKU/size.
+# What a style is offered in is read from its product page — the size table's
+# own header row (waists / sizes) and first column (inseams / lengths) — never
+# from a list in this file.  Until 2026-12-07 PRODUCT_MAP's "sizes" decided it:
+#   * a waist missing from that list was called "not offered" without a look at
+#     the page (10030232 46x32 on PO 317026: the shop had added 46, 48 and 50);
+#   * a waist ON the list but not on the page was looked up by its POSITION in
+#     the list — another size's column as soon as list and page differ.
+# One JS call reads the table the way a person does: the header row with the
+# most cells gives the column labels, the first cell of each body row the row
+# label, and a size is the cell where its column and its row meet.  Every size
+# cell carries a small price table of its own (the hover box), so only a table
+# that is not inside another table's cell can be the size table.
+_SIZE_TABLE_JS = r"""
+    var wantCol = String(arguments[0] == null ? '' : arguments[0]);
+    var wantRow = String(arguments[1] == null ? '' : arguments[1]);
+    function txt(e) { return (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim(); }
+    function cellsOf(tr) {
+        var list = [], pos = 0;
+        for (var i = 0; i < tr.children.length; i++) {
+            var c = tr.children[i];
+            if (c.tagName !== 'TD' && c.tagName !== 'TH') continue;
+            list.push({el: c, at: pos});
+            pos += (c.colSpan > 0 ? c.colSpan : 1);
+        }
+        return {cells: list, width: pos};
+    }
+    var all = document.querySelectorAll('table'), best = null, bestScore = 0;
+    for (var i = 0; i < all.length; i++) {
+        var t = all[i];
+        if (t.parentElement && t.parentElement.closest('table')) continue;
+        var score = t.querySelectorAll("input[type='number']").length * 1000
+                  + t.querySelectorAll("td[class*='sticky']").length;
+        if (score > bestScore) { best = t; bestScore = score; }
+    }
+    var out = {found: !!best, tables: all.length, cols: [], rows: [], sticky: 0, inputs: 0,
+               colHits: 0, rowHits: 0, aligned: true, cell: null, input: null, pill: '', blank: false};
+    if (!best) return out;
+    out.inputs = best.querySelectorAll("input[type='number']").length;
+    out.sticky = best.querySelectorAll("td[class*='sticky']").length;
+    var headRow = null, hc = null;
+    var hrows = best.tHead ? best.tHead.rows : (best.rows.length ? [best.rows[0]] : []);
+    for (var i = 0; i < hrows.length; i++) {
+        var c = cellsOf(hrows[i]);
+        if (!hc || c.cells.length > hc.cells.length) { hc = c; headRow = hrows[i]; }
+    }
+    if (!hc) return out;
+    var colAt = -1;
+    for (var i = 0; i < hc.cells.length; i++) {
+        var label = hc.cells[i].el.querySelector('input') ? '' : txt(hc.cells[i].el);
+        if (!label) continue;
+        out.cols.push(label);
+        if (wantCol && label === wantCol) { out.colHits++; colAt = hc.cells[i].at; }
+    }
+    var rc = null;
+    for (var b = 0; b < best.tBodies.length; b++) {
+        var rs = best.tBodies[b].rows;
+        for (var r = 0; r < rs.length; r++) {
+            if (rs[r] === headRow) continue;
+            var c = cellsOf(rs[r]);
+            if (!c.cells.length) continue;
+            var first = c.cells[0].el;
+            var label = first.querySelector('input') ? '' : txt(first);
+            if (!label || label.length > 24) continue;
+            out.rows.push(label);
+            if (wantRow && label === wantRow) { out.rowHits++; rc = c; }
+        }
+    }
+    if (out.colHits === 1 && out.rowHits === 1) {
+        out.aligned = (rc.width === hc.width);
+        for (var i = 1; out.aligned && i < rc.cells.length; i++) {
+            if (rc.cells[i].at !== colAt) continue;
+            var cell = rc.cells[i].el;
+            if (cell.colSpan > 1) break;
+            out.cell = cell;
+            out.input = cell.querySelector("input[type='number']");
+            var spans = cell.querySelectorAll('span');
+            for (var s = 0; s < spans.length; s++) {
+                if ((spans[s].innerText || spans[s].textContent || '').indexOf('$') >= 0) {
+                    out.pill = String(spans[s].className || '');
+                    break;
+                }
+            }
+            out.blank = !out.input && !out.pill && txt(cell) === '';
+            break;
+        }
+        if (!out.cell) out.aligned = false;
+    }
+    return out;
+"""
 
-    Supports both:
-      1) Waist×inseam grid (inseam as sticky row header, waist as columns), and
-      2) Single-dimension tables (waist only as row labels).
+
+def _read_size_table(driver, col_label="", row_label="") -> dict:
+    """The style's size table as the product page shows it right now:
+    'found', 'cols' (the header's labels), 'rows' (the first column's labels),
+    'sticky' / 'inputs' (how many row-header cells and quantity boxes it has)
+    and, when a column and a row are named and each is there exactly once,
+    'cell' / 'input' (the elements), 'pill' (the price pill's classes),
+    'blank' (an empty cell) and 'aligned' (the row lines up with the header).
+    {'error': why} when the page could not be asked."""
+    try:
+        t = driver.execute_script(_SIZE_TABLE_JS, col_label, row_label)
+    except Exception as e:
+        return {"error": _short(e)}
+    return t if isinstance(t, dict) else {"error": "the page gave no answer"}
+
+
+# What the page showed the last time a size was not found on it (one line for
+# the log and for skipped_orders.xlsx, so a person can check the verdict).
+_NOT_OFFERED = {"why": ""}
+
+
+def _locate_qty_input_and_context(driver, sku, waist, inseam):
+    """Find the quantity box of one size of a style on its product page.
+
+    Returns (qty_input, cell) when the size is there and takes a quantity, and
+    None when the page's own size table shows that the style does not come in
+    that size: no such column, no such row, or an empty cell where they meet
+    (what was seen is left in _NOT_OFFERED).  Raises UnorderableSizeError when
+    the size is there but takes no quantity (.sold_out: greyed price, i.e.
+    sold out with no restock date), and SizeGridNotLoaded when the table cannot
+    be read — the answer is never a guess.
+
+    Tables: a waist x inseam grid (modes 'grid' / 'auto'), a size x length grid
+    ('length_grid': Short / Regular / Long / Unhemmed rows), or a single list
+    of sizes down the side ('row', and 'auto' when the table has no row
+    headers).
     """
-    sizes = PRODUCT_MAP[sku].get("sizes", [])
     mode = PRODUCT_MAP[sku].get("mode", "auto")
+    _NOT_OFFERED["why"] = ""
 
     try:
         waist_i = int(waist) if waist is not None and str(waist).strip() != "" else None
@@ -435,60 +560,6 @@ def _locate_qty_input_and_context(driver, sku, waist, inseam):
     # Raw string form needed for length_grid products (Short/Regular/Long/Unhemmed)
     inseam_str = str(inseam).strip() if inseam is not None else ""
 
-    # Shared helper: derive the 1-based column index for a given waist/size value
-    # by scanning the table header.  Defined at outer scope so both try_grid and
-    # try_length_grid can call it.
-    def _col_index_for_waist(table, w):
-        w = str(w).strip()
-        xpaths = [
-            f".//thead//tr//*[self::th or self::td][normalize-space()='{w}' and not(.//input)]",
-            f".//tr[1]//*[self::th or self::td][normalize-space()='{w}' and not(.//input)]",
-            f".//*[self::th or self::td][normalize-space()='{w}' and not(.//input)]",
-        ]
-        for xp in xpaths:
-            els = table.find_elements(By.XPATH, xp)
-            if not els:
-                continue
-            el = els[0]
-            return len(el.find_elements(By.XPATH, "preceding-sibling::*[self::th or self::td]")) + 1
-        return None
-
-    def try_grid():
-        # requires inseam row header + waist list
-        if inseam_i is None:
-            return None
-        if sizes and waist_i not in sizes:
-            return None
-
-        # Locate the inseam row in the size grid
-        header_td = driver.find_element(
-            By.XPATH,
-            f"//td[contains(@class,'sticky') and normalize-space()='{inseam_i}']"
-        )
-
-        # Resolve the target cell by column index
-        row = header_td.find_element(By.XPATH, "ancestor::tr[1]")
-        table = header_td.find_element(By.XPATH, "ancestor::table[1]")
-        col_idx = _col_index_for_waist(table, waist_i)
-
-        # Fallback to the old behavior if we couldn't resolve the header column.
-        if col_idx is None and sizes:
-            # sizes.index(...) is 0-based and references the waist columns only;
-            # add 2 to account for the sticky inseam cell at the start of the row.
-            col_idx = sizes.index(waist_i) + 2
-
-        if col_idx is None:
-            return None
-
-        row_cells = row.find_elements(By.XPATH, "./*[self::td or self::th]")
-        if col_idx < 1 or col_idx > len(row_cells):
-            return None
-        cell = row_cells[col_idx - 1]
-        inputs = cell.find_elements(By.CSS_SELECTOR, "input[type='number']")
-        if inputs:
-            return inputs[0], cell
-        raise UnorderableSizeError(f"{sku} size {waist_i}{('x'+str(inseam_i)) if inseam_i is not None else ''} is not orderable (no qty input)")
-
     def try_row():
         # single-dimension table where the size is a row label
         row = driver.find_element(By.XPATH, f"//tr[.//*[self::td or self::th][normalize-space()='{waist_i}']]")
@@ -498,77 +569,64 @@ def _locate_qty_input_and_context(driver, sku, waist, inseam):
         qty_input = qty_inputs[0]
         return qty_input, row
 
-    def try_length_grid():
-        """Find the qty input for length_grid products (e.g. F52594X250) whose row
-        labels are text (Short / Regular / Long / Unhemmed) rather than integers."""
-        # inseam holds the normalised length label; waist holds the numeric size.
-        length_label = normalize_length(inseam_str) or inseam_str
-        if not length_label or waist_i is None:
-            return None
-
-        try:
-            header_td = driver.find_element(
-                By.XPATH,
-                f"//td[contains(@class,'sticky') and normalize-space()='{length_label}']"
-            )
-        except NoSuchElementException:
-            return None
-
-        row   = header_td.find_element(By.XPATH, "ancestor::tr[1]")
-        table = header_td.find_element(By.XPATH, "ancestor::table[1]")
-        col_idx = _col_index_for_waist(table, waist_i)
-
-        if col_idx is None and sizes:
-            try:
-                col_idx = sizes.index(waist_i) + 2  # +1 sticky label + 1-based
-            except ValueError:
-                return None
-
-        if col_idx is None:
-            return None
-
-        row_cells = row.find_elements(By.XPATH, "./*[self::td or self::th]")
-        if col_idx < 1 or col_idx > len(row_cells):
-            return None
-
-        cell   = row_cells[col_idx - 1]
-        inputs = cell.find_elements(By.CSS_SELECTOR, "input[type='number']")
-        if inputs:
-            return inputs[0], cell
-        raise UnorderableSizeError(
-            f"{sku} size {waist_i} {length_label} is not orderable (no qty input)"
-        )
-
-    if mode == "grid":
-        try:
-            return try_grid()
-        except Exception:
-            return None
     if mode == "row":
         try:
             return try_row()
         except Exception:
             return None
+
     if mode == "length_grid":
+        col_name, row_name = "size", "length"
+        row_label = normalize_length(inseam_str) or inseam_str
+        size = f"{waist_i} {row_label}".strip()
+    else:
+        col_name, row_name = "waist", "inseam"
+        row_label = "" if inseam_i is None else str(inseam_i)
+        size = f"{waist_i}{('x' + row_label) if row_label else ''}"
+    col_label = "" if waist_i is None else str(waist_i)
+
+    t = _read_size_table(driver, col_label, row_label)
+    cols, rows = list(t.get("cols") or []), list(t.get("rows") or [])
+    if mode == "auto" and t.get("found") and not t.get("sticky"):
+        # No row headers: a single list of sizes, each size a row of its own.
+        # (Never on a waist x inseam grid — there the first row whose label
+        # happened to equal the wanted waist would be an INSEAM row.)
         try:
-            return try_length_grid()
-        except UnorderableSizeError:
-            raise
+            return try_row()
         except Exception:
             return None
-
-    # auto: try grid first, then row-based
-    try:
-        res = try_grid()
-        if res:
-            return res
-    except Exception:
-        pass
-
-    try:
-        return try_row()
-    except Exception:
+    if t.get("error") or not t.get("found") or not t.get("sticky") or len(cols) < 2 or not rows:
+        why = t.get("error") or (f"{len(cols)} column label(s), {len(rows)} row label(s), "
+                                 f"{t.get('tables', 0)} table(s) on the page")
+        raise SizeGridNotLoaded(f"the size table of {sku} could not be read ({why}) — nothing is known about "
+                                "the size; the PO was NOT skipped, re-run to retry")
+    listed = f"the shop's size table for {sku} lists {col_name} {', '.join(cols)} and {row_name} {', '.join(rows)}"
+    if not col_label or not row_label:
+        _NOT_OFFERED["why"] = (f"the order line gives no {row_name if col_label else col_name} "
+                               f"({listed}; a size needs both)")
         return None
+    if col_label not in cols or row_label not in rows:
+        _NOT_OFFERED["why"] = f"{listed} — {size} is not in it"
+        return None
+    if t.get("colHits") != 1 or t.get("rowHits") != 1 or not t.get("aligned") or t.get("cell") is None:
+        raise SizeGridNotLoaded(f"the size table of {sku} could not be read for {size} (its rows and header do "
+                                "not line up, or a label is there twice) — nothing is known about the size; "
+                                "the PO was NOT skipped, re-run to retry")
+    cell, qty_input = t["cell"], t.get("input")
+    if qty_input is not None:
+        return qty_input, cell
+    if t.get("blank"):
+        _NOT_OFFERED["why"] = (f"the shop's size table for {sku} has {col_name} {col_label} and {row_name} "
+                               f"{row_label}, but the cell for {size} is empty — the style is not made in "
+                               "that combination")
+        return None
+    # The size is on the page but takes no quantity.  A greyed (slate) price is
+    # the shop's "sold out, no restock date" — the same pill _cell_shows_sold_out
+    # looks for when the cell does have a quantity box.
+    pill = str(t.get("pill") or "")
+    err = UnorderableSizeError(f"{sku} size {size} is not orderable (no qty input)")
+    err.sold_out = "bg-slate-100" in pill and "text-slate-500" in pill
+    raise err
 
 
 def _cell_shows_sold_out(driver, context):
@@ -728,9 +786,16 @@ def try_add_line(driver, sku, waist, inseam, qty):
                 open_product_page(driver, sku)
             located = _locate_qty_input_and_context(driver, sku, waist, inseam)
     except UnorderableSizeError as e:
+        if getattr(e, "sold_out", False):
+            # On the page, greyed price, no quantity box: sold out with no
+            # restock date — not "a size the style does not come in".
+            print(f"ℹ️  {e}: the shop shows it sold out with no restock date (greyed price).")
+            return ('unavailable', 'sold out with no restock date (greyed price)')
         return ('fatal_unorderable_size', str(e))
     if not located:
-        # Only here, with the size grid demonstrably on the page: not offered.
+        # Only here, with the size table read from the page itself: not offered.
+        if _NOT_OFFERED["why"]:
+            print(f"ℹ️  {sku}: {_NOT_OFFERED['why']}.")
         return ('unavailable', 'size not found on page')
 
     qty_input, context = located
@@ -1447,7 +1512,9 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
             return "skipped"
         if status == 'unavailable':
             unavailable_lines.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
-                                      "why": reason or "unavailable"})
+                                      "why": reason or "unavailable",
+                                      # what the page showed, for the person who reads the skip
+                                      "seen": _NOT_OFFERED["why"] if reason == 'size not found on page' else ""})
 
     still_unresolved = []
     for rec in unavailable_lines:
@@ -1537,6 +1604,7 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
         detail = "; ".join(
             f"{b['sku']} {b['waist']}{('x' + str(b['inseam'])) if b.get('inseam') is not None else ''} "
             f"x{b['qty']}: {plain.get(b.get('why', ''), b.get('why') or b['reason'])}"
+            + (f" [{b['seen']}]" if b.get("seen") else "")
             for b in hard_blockers)
         log_skipped_order(po_number, f"Order skipped (back order or unavailable size) — {detail}")
         if _bo is not None and not DRY_RUN:
