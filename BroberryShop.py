@@ -1064,11 +1064,35 @@ def wait_for_shop_order(driver, po, timeout: int = 40) -> str:
         time.sleep(2.0)
 
 
+# The cart as the shop hands it to its own Cart Summary page: the page data
+# that arrives with the page (the list the table is drawn from).  It is there
+# the moment the page has loaded.  The table is drawn afterwards — and never
+# for an empty cart, where the page stays blank (seen 2026-12-07) — so drawn
+# rows alone cannot tell "empty" from "not drawn yet".
+_CART_DATA_JS = """
+    try {
+        var p = JSON.parse(document.getElementById('app').dataset.page);
+        if (p.component !== 'Shop/Order/Summary') return null;
+        var d = (p.props.orderProductItems || {}).data;
+        return Array.isArray(d) ? d.length : null;
+    } catch (e) { return null; }
+"""
+
+
 def cart_row_count(driver) -> int:
+    """Lines in the cart: what the Cart Summary page's own data lists or the
+    rows it has drawn, whichever is more."""
     driver.get(SUMMARY_URL)
     time.sleep(0.8)
     with _no_implicit(driver):
-        return len(driver.find_elements(By.CSS_SELECTOR, "table tbody tr"))
+        rows = len(driver.find_elements(By.CSS_SELECTOR, "table tbody tr"))
+        try:
+            listed = driver.execute_script(_CART_DATA_JS)
+        except Exception:
+            listed = None
+    if isinstance(listed, int) and not isinstance(listed, bool):
+        return max(rows, listed)
+    return rows
 
 
 def ensure_empty_cart(driver) -> None:
@@ -1112,24 +1136,160 @@ def zip5(raw) -> str:
     return digits or s
 
 
-def verify_review_page(driver, po_number, expected_qty: int, ship_zip) -> None:
-    """Refuse to check out unless 'Review Your Order' shows THIS order."""
+# ─── THE ORDER, SIZE BY SIZE (added 2026-12-07) ───────────────────────────────
+# The last gate used to compare the PO number, the ZIP and the TOTAL quantity.
+# A line that went into another size's box (the stale size list found with
+# PO 317026 could do that) or onto another product's page (a product link gone
+# stale) leaves all three unchanged.  The shop's own order table on 'Review
+# Your Order' — Item #, Size, Size2, QTY, written by the shop from what is
+# really in the order — is the independent witness: it must list the PO's
+# lines, size by size, before Complete Checkout is clicked.
+
+def _size_text(v) -> str:
+    """One size the way it is compared: '34' for 34 / '34.0' / ' 34 ', a length
+    in lower case ('regular' for 'Reg' / 'REGULAR'), '' for none."""
+    s = "" if v is None else str(v).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    try:
+        f = float(s)
+        if f == int(f):
+            return str(int(f))
+    except (ValueError, OverflowError):
+        pass
+    return (normalize_length(s) or s).lower()
+
+
+def _line_name(key) -> str:
+    """'3W045DK 34x32' / 'F52594X250 8 Regular' — a line in a message."""
+    style, a, b = key
+    size = f"{a}x{b}" if a.isdigit() and b.isdigit() else f"{a} {b.capitalize()}".strip()
+    return f"{style} {size}".strip()
+
+
+def expected_order_lines(po_lines, subs=None) -> dict:
+    """What the order must hold, as {(style, size, size2): quantity}: the PO's
+    lines, a line this run substituted (3W045CH <-> 3W045DK …) counted under
+    its substitute.  po_lines: dicts with sku / waist / inseam / qty; subs:
+    {(sku, size, size2): substitute} as recorded when the substitute went in."""
+    subs = subs or {}
+    want = {}
+    for ln in po_lines or []:
+        sku = str(ln.get("sku") or "").strip().upper()
+        a, b = _size_text(ln.get("waist")), _size_text(ln.get("inseam"))
+        style = str(subs.get((sku, a, b)) or sku).strip().upper()
+        try:
+            qty = int(ln.get("qty") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        want[(style, a, b)] = want.get((style, a, b), 0) + qty
+    return want
+
+
+def _style_of(item_text, known) -> str:
+    """The item number the PO uses for a line of the shop's order table.  The
+    shop writes its own style number there ('103W045DK' for the PO's 3W045DK),
+    so: the known item number that the text contains, the longest one first."""
+    t = " ".join(str(item_text or "").split()).upper()
+    for code in sorted({str(k).upper() for k in known if k}, key=len, reverse=True):
+        if code and code in t:
+            return code
+    return t
+
+
+def shown_order_lines(heads, rows, known_styles) -> tuple:
+    """Read the shop's order table: ({(style, size, size2): quantity}, problems).
+    Columns are found by their headings, never by position."""
+    as_shown = [" ".join(str(h or "").split()) for h in heads or []]
+    names = [h.lower() for h in as_shown]
+    missing = [h for h in ("Item #", "Size", "Size2", "QTY") if h.lower() not in names]
+    if missing:
+        return {}, [f"the order table has no {' / '.join(missing)} column (its columns: "
+                    f"{', '.join(h or '(blank)' for h in as_shown) or 'none'}) — the sizes could not be checked"]
+    ci, c1, c2, cq = (names.index(h) for h in ("item #", "size", "size2", "qty"))
+    got, problems = {}, []
+    for n, r in enumerate(rows or [], 1):
+        if not r:
+            continue
+        if max(ci, c1, c2, cq) >= len(r):
+            problems.append(f"line {n} of the order table has {len(r)} cell(s) where {len(names)} were expected")
+            continue
+        qty = str(r[cq]).strip()
+        style = _style_of(r[ci], known_styles)
+        key = (style, _size_text(r[c1]), _size_text(r[c2]))
+        if not qty.isdigit() or not style:
+            problems.append(f"line {n} of the order table could not be read (item {str(r[ci])[:30]!r}, "
+                            f"quantity {qty[:12]!r})")
+            continue
+        got[key] = got.get(key, 0) + int(qty)
+    return got, problems
+
+
+def order_line_problems(expected, shown) -> list:
+    """Every difference between what the PO asks for and what the shop's order
+    table lists, in plain words ([] = the same, size by size)."""
+    out = []
+    for key in sorted(set(expected) | set(shown)):
+        w, g = expected.get(key, 0), shown.get(key, 0)
+        if w == g:
+            continue
+        if not g:
+            out.append(f"{_line_name(key)} x{w} is on the PO but not in the order")
+        elif not w:
+            out.append(f"{_line_name(key)} x{g} is in the order but not on the PO")
+        else:
+            out.append(f"{_line_name(key)}: the order has {g}, the PO {w}")
+    return out
+
+
+# The review page as it stands: the PO and ship-to blocks, and every table with
+# its headings and rows.  Cell text is read as written (textContent): on a
+# narrow window the shop hides most of the columns, and the answer must not
+# depend on the window.
+_REVIEW_JS = """
+    function cell(e){ return (e.textContent || '').replace(/\\s+/g, ' ').trim(); }
+    function block(label){
+        var e = [...document.querySelectorAll('div')].filter(function(x){
+            var t = (x.innerText || '').trim();
+            return t.indexOf(label) === 0 && t.length < 400; });
+        e.sort(function(a, b){ return a.innerText.length - b.innerText.length; });
+        return e.length ? e[0].innerText : '';
+    }
+    var tables = [...document.querySelectorAll('table')].map(function(t){
+        return {heads: [...t.querySelectorAll('thead th')].map(cell),
+                rows: [...t.querySelectorAll('tbody tr')].map(function(r){
+                    return [...r.querySelectorAll('td')].map(cell); })};
+    });
+    return {tables: tables, ship: block('Shipping address:'), po: block('Purchase Order:')};
+"""
+REVIEW_WAIT_S = 10.0        # how long the review page gets to draw its order table
+
+
+def _review_table(data) -> dict:
+    """The order table of the review page: the one with a QTY column."""
+    for t in (data or {}).get("tables") or []:
+        if "QTY" in [str(h).strip().upper() for h in t.get("heads") or []]:
+            return t
+    return {}
+
+
+def verify_review_page(driver, po_number, expected_qty: int, ship_zip, expected_lines=None) -> None:
+    """Refuse to check out unless 'Review Your Order' shows THIS order: the PO
+    number, the ZIP, the total quantity and — when expected_lines is given
+    ({(style, size, size2): quantity}, see expected_order_lines) — the same
+    items size by size."""
     WebDriverWait(driver, 20).until(EC.url_contains("/shop/order/review"))
     time.sleep(0.5)
-    with _no_implicit(driver):
-        data = driver.execute_script("""
-            var heads = [...document.querySelectorAll('table thead th')].map(function(e){ return (e.innerText||'').trim(); });
-            var rows = [...document.querySelectorAll('table tbody tr')].map(function(r){
-                return [...r.querySelectorAll('td')].map(function(c){ return (c.innerText||'').trim(); }); });
-            function block(label){
-                var e = [...document.querySelectorAll('div')].filter(function(x){
-                    var t = (x.innerText || '').trim();
-                    return t.indexOf(label) === 0 && t.length < 400; });
-                e.sort(function(a, b){ return a.innerText.length - b.innerText.length; });
-                return e.length ? e[0].innerText : '';
-            }
-            return {heads: heads, rows: rows, ship: block('Shipping address:'), po: block('Purchase Order:')};
-        """) or {}
+    # The page draws itself after the address bar has changed: look until the
+    # PO and the order table with at least one line are there.
+    end = time.time() + REVIEW_WAIT_S
+    while True:
+        with _no_implicit(driver):
+            data = driver.execute_script(_REVIEW_JS) or {}
+        table = _review_table(data)
+        if ((data.get("po") or "").strip() and table.get("rows")) or time.time() >= end:
+            break
+        time.sleep(0.25)
     po = str(po_number).strip()
     po_block = " ".join((data.get("po") or "").split())
     if po not in po_block.split():
@@ -1138,19 +1298,41 @@ def verify_review_page(driver, po_number, expected_qty: int, ship_zip) -> None:
     z = zip5(ship_zip)
     if z and z not in ship:
         raise RuntimeError(f"review page ship-to has no ZIP {z}: {ship!r}")
-    heads = data.get("heads") or []
-    rows = [r for r in (data.get("rows") or []) if r]
-    if "QTY" not in heads:
-        raise RuntimeError(f"review page has no QTY column (headers: {heads})")
-    qi = heads.index("QTY")
+    heads = [str(h).strip() for h in table.get("heads") or []]
+    rows = [r for r in (table.get("rows") or []) if r]
+    if "QTY" not in [h.upper() for h in heads]:
+        seen = [h for t in data.get("tables") or [] for h in t.get("heads") or []]
+        raise RuntimeError(f"review page has no QTY column (headers: {seen})")
+    qi = [h.upper() for h in heads].index("QTY")
     total = 0
     for r in rows:
         if qi < len(r) and r[qi].isdigit():
             total += int(r[qi])
+    lines_note = ""
+    if expected_lines is not None:
+        # Size by size first: it names the line that is wrong, where the total
+        # below can only say that something is.
+        known = set(PRODUCT_MAP) | {k[0] for k in expected_lines}
+        shown, problems = shown_order_lines(heads, rows, known)
+        problems = problems or order_line_problems(expected_lines, shown)
+        if problems:
+            # Every difference goes to the log; the order's result line (cut
+            # at 300 characters) names the first three.
+            print(f"✖ PO {po}: the order on the shop's review page is not what the PO orders:")
+            for p in problems:
+                print(f"     - {p}")
+            raise RuntimeError("the shop's order is not the PO, size by size — NOT checked out: "
+                               + "; ".join(problems[:3])
+                               + (f"; and {len(problems) - 3} more (see the log)" if len(problems) > 3 else ""))
+        lines_note = f" in {len(shown)} line(s) that match the PO size by size"
+    # The total comes from the PO file itself (expected_total_qty), not from
+    # the lines this run worked through: it also catches a PO line that was
+    # left out before anything was added.
     if expected_qty >= 0 and total != expected_qty:
         raise RuntimeError(f"review page totals {total} unit(s) but the PO has {expected_qty} "
                            "(a line was dropped or is missing)")
-    print(f"✓ Review page verified: PO {po}, {total} unit(s), ship-to {ship.replace('Shipping address:', '').strip()[:90]}")
+    print(f"✓ Review page verified: PO {po}, {total} unit(s){lines_note}, "
+          f"ship-to {ship.replace('Shipping address:', '').strip()[:90]}")
 
 
 def load_results() -> dict:
@@ -1478,6 +1660,8 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
 
     # Add all requested lines, attempt substitutions for unavailable
     unavailable_lines = []
+    po_lines = []   # every line as the PO orders it — what the review page must list, size by size
+    subs = {}       # (item, size, size2) -> the substitute this run put in its place
     for _, row in df.iterrows():
         sku    = str(row["Item-Number"]).strip()
         waist_v  = row.get("Size-1", "")
@@ -1501,6 +1685,7 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
             inseam = int(inseam_v) if str(inseam_v).strip() != "" and str(inseam_v).lower() != "nan" else None
         qty_v  = row.get("Qty", 0)
         qty    = int(qty_v) if str(qty_v).strip() != "" and str(qty_v).lower() != "nan" else 0
+        po_lines.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty})
 
         status, reason = try_add_line(driver, sku, waist, inseam, qty)
         if status == 'fatal_unorderable_size':
@@ -1524,6 +1709,7 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
             status, _ = try_add_line(driver, alt, rec["waist"], rec["inseam"], rec["qty"])
             if status == 'added':
                 notes.append(f"{sku} {rec['waist']}{('x'+str(rec['inseam'])) if rec['inseam'] is not None else ''} subbed to {alt} due to unavailable size.")
+                subs[(str(sku).upper(), _size_text(rec["waist"]), _size_text(rec["inseam"]))] = alt
             else:
                 still_unresolved.append(rec)
         else:
@@ -1577,6 +1763,7 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
                 orig_row = find_summary_row(driver, sku, waist, inseam)
                 if orig_row: remove_summary_row(driver, orig_row)
                 notes.append(f"{sku} {waist}{('x'+str(inseam)) if inseam is not None else ''} subbed to {alt} due to back order.")
+                subs[(str(sku).upper(), _size_text(waist), _size_text(inseam))] = alt
             else:
                 if alt_row: remove_summary_row(driver, alt_row)
                 hard_blockers.append({"sku": sku, "waist": waist, "inseam": inseam, "qty": qty,
@@ -1668,8 +1855,9 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
     )))
     driver.execute_script("arguments[0].click();", review_btn)
 
-    # Last gate: the review page must show THIS order before checkout.
-    verify_review_page(driver, po_number, expected_qty, ship_zip)
+    # Last gate: the review page must show THIS order before checkout — the PO,
+    # the ZIP, the total quantity and the PO's own items, size by size.
+    verify_review_page(driver, po_number, expected_qty, ship_zip, expected_order_lines(po_lines, subs))
     if DRY_RUN:
         print(f"[DRY_RUN] PO {po_number}: review page verified — checkout NOT clicked.")
         clear_cart(driver)
