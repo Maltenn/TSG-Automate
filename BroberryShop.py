@@ -899,37 +899,56 @@ def remove_summary_row(driver, tr):
 
 # ─── ORDER PROCESSING ─────────────────────────────────────
 
-def has_propper_or_wrangler_items(driver):
-    """
-    Check if the current cart/summary contains Propper or Wrangler items.
-    Returns True if any items match Propper (F*) or Wrangler (3W*, 10FR*) product codes.
-    """
+# Propper and Wrangler items ship on TSG's own carrier account: its number goes
+# into the Shipper Number box of the shipping page.  The item numbers below are
+# the PO's.  The shop writes the RIGGS ones with "10" in front (103W045DK for
+# the PO's 3W045DK), so an item is recognised by what its number CONTAINS: the
+# test used to be "starts with", and no RIGGS order got the number
+# (seen on the shop's own review page, 2026-12-08).
+SHIPPER_NUMBER = "955617339"
+SHIPPER_ACCOUNT_ITEMS = ("F52944", "F52594", "3W045", "3W060", "10FR13", "10FR47")
+
+
+def ships_on_shipper_account(item_text) -> bool:
+    """True for a Propper or Wrangler item number, as the PO writes it
+    (3W045DK) or as the shop does (103W045DK)."""
+    t = "".join(str(item_text or "").split()).upper()
+    return any(code in t for code in SHIPPER_ACCOUNT_ITEMS)
+
+
+# The item numbers of the cart as the shop hands them to its own Cart Summary
+# page (see _CART_DATA_JS): there the moment the page has loaded, drawn or not.
+_CART_ITEMS_JS = """
+    try {
+        var p = JSON.parse(document.getElementById('app').dataset.page);
+        if (p.component !== 'Shop/Order/Summary') return [];
+        var d = (p.props.orderProductItems || {}).data;
+        return Array.isArray(d) ? d.map(function(s){ return String((s && s.style_no) || ''); }) : [];
+    } catch (e) { return []; }
+"""
+
+
+def has_propper_or_wrangler_items(driver, order_items=None):
+    """Does this order hold a Propper or Wrangler item (-> shipper number)?
+
+    Asked three ways, and one yes is enough: the order's own items
+    (order_items: the item numbers this run put in the cart for the PO), the
+    rows the Cart Summary page has drawn, and the list that page arrives with.
+    A page that cannot be read no longer means 'no'."""
+    items = [str(i) for i in (order_items or []) if i]
     try:
         driver.get(SUMMARY_URL)
         time.sleep(0.5)
-        rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
-        
-        for tr in rows:
+        for tr in driver.find_elements(By.CSS_SELECTOR, "table tbody tr"):
             tds = tr.find_elements(By.CSS_SELECTOR, "td")
-            if not tds or len(tds) < 1:
-                continue
-            item_text = tds[0].text.strip()
-            
-            # Check for Propper items (start with F)
-            if item_text.startswith("F52944") or item_text.startswith("F52594"):
-                return True
-            
-            # Check for Wrangler items (start with 3W or 10FR)
-            if (item_text.startswith("3W045") or 
-                item_text.startswith("3W060") or 
-                item_text.startswith("10FR13") or 
-                item_text.startswith("10FR47")):
-                return True
-                
-        return False
+            if tds:
+                items.append(tds[0].text or tds[0].get_attribute("textContent") or "")
+        listed = driver.execute_script(_CART_ITEMS_JS)
+        if isinstance(listed, list):
+            items += [str(s) for s in listed if s]
     except Exception as e:
-        print(f"⚠️  Could not check for Propper/Wrangler items: {e}")
-        return False
+        print(f"⚠️  Could not read the cart for Propper/Wrangler items: {e}")
+    return any(ships_on_shipper_account(i) for i in items)
 
 def clear_cart(driver):
     """Remove all lines from the cart summary (used when skipping an order)."""
@@ -1555,9 +1574,44 @@ def fill_shipper_number(driver, shipper_number):
         shipper_field = wait.until(EC.element_to_be_clickable((By.ID, "order-shipper-number")))
         shipper_field.clear()
         shipper_field.send_keys(str(shipper_number))
-        print(f"✓ Shipper number {shipper_number} added to order")
+        held = (shipper_field.get_attribute("value") or "").strip()
+        if held == str(shipper_number):
+            print(f"✓ Shipper number {shipper_number} added to order")
+        else:
+            print(f"⚠️  The Shipper Number box holds {held!r} after {shipper_number} was typed into it.")
     except Exception as e:
         print(f"⚠️  Could not fill shipper number field: {e}")
+
+
+# The shipping lines of 'Review Your Order', as the shop writes them:
+# "Shipping Method: (1.50lbs) | Shipper Account : 955617339" — the shipper
+# number stands behind the name of the shipping option.
+_REVIEW_SHIPPING_JS = """
+    function cell(e){ return (e.textContent || '').replace(/\\s+/g, ' ').trim(); }
+    var dt = [...document.querySelectorAll('dt')].filter(function(x){
+        return cell(x).indexOf('Shipping Method:') === 0; })[0];
+    if (!dt) return '';
+    var parts = [...dt.children].map(cell).filter(Boolean);
+    return parts.length ? parts.join(' | ') : cell(dt);
+"""
+
+
+def shipper_number_on_review(driver, po_number, shipper_number) -> bool:
+    """Say in the log whether 'Review Your Order' shows the shipper number that
+    was entered.  It only reports: the order is the PO's either way, and it is
+    not held back for this (it was not before this look existed)."""
+    try:
+        with _no_implicit(driver):
+            line = " ".join(str(driver.execute_script(_REVIEW_SHIPPING_JS) or "").split())
+    except Exception as e:
+        line = f"could not be read: {_short(e)}"
+    if str(shipper_number) in line:
+        print(f"✓ Review page shows shipper number {shipper_number} ({line[:80]})")
+        return True
+    print(f"⚠️  PO {po_number}: shipper number {shipper_number} was entered, but the review page does not show it "
+          f"(its shipping lines: {line[:140] or 'none found'}). The order is not held back for this — "
+          "check the shipper number on this order in the shop.")
+    return False
 
 def submit_order(driver) -> bool:
     """Click Complete Checkout.  Returns True if the shop's confirmation was
@@ -1809,10 +1863,11 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
     # Quick data sanity notes (optional; can be removed to speed up)
     # ... (kept minimal to focus on login/session fix)
 
-    # Check if order contains Propper or Wrangler items
+    # Check if order contains Propper or Wrangler items (RIGGS included: the
+    # order's own item numbers are asked too, not only what the cart page shows).
     shipper_number = None
-    if has_propper_or_wrangler_items(driver):
-        shipper_number = "955617339"
+    if has_propper_or_wrangler_items(driver, [style for style, _a, _b in expected_order_lines(po_lines, subs)]):
+        shipper_number = SHIPPER_NUMBER
         print(f"✓ Order contains Propper/Wrangler items - will use shipper number {shipper_number}")
 
     # Go to checkout/address page directly (more reliable than clicking a button
@@ -1858,6 +1913,8 @@ def process_csv(driver, csv_path, account_email=None, expected_qty=-1):
     # Last gate: the review page must show THIS order before checkout — the PO,
     # the ZIP, the total quantity and the PO's own items, size by size.
     verify_review_page(driver, po_number, expected_qty, ship_zip, expected_order_lines(po_lines, subs))
+    if shipper_number:
+        shipper_number_on_review(driver, po_number, shipper_number)
     if DRY_RUN:
         print(f"[DRY_RUN] PO {po_number}: review page verified — checkout NOT clicked.")
         clear_cart(driver)

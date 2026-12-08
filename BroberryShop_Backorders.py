@@ -1115,6 +1115,19 @@ def _remove_summary_row(driver, tr):
     time.sleep(0.3)
 
 
+# Propper and Wrangler items ship on TSG's own carrier account (shipper number).
+# The item numbers are the PO's; the shop writes the RIGGS ones with "10" in
+# front (103W045DK for the PO's 3W045DK), so an item is recognised by what its
+# number CONTAINS — "starts with" never matched a RIGGS line (seen 2026-12-08).
+# Mirrors ships_on_shipper_account in BroberryShop.py.
+SHIPPER_ACCOUNT_ITEMS = ("F52944", "F52594", "3W045", "3W060", "10FR13", "10FR47")
+
+
+def ships_on_shipper_account(item_text) -> bool:
+    t = "".join(str(item_text or "").split()).upper()
+    return any(code in t for code in SHIPPER_ACCOUNT_ITEMS)
+
+
 def has_propper_or_wrangler_items(driver):
     """Check if the current cart contains Propper or Wrangler items."""
     try:
@@ -1125,8 +1138,7 @@ def has_propper_or_wrangler_items(driver):
             tds = tr.find_elements(By.CSS_SELECTOR, "td")
             if not tds:
                 continue
-            item_text = tds[0].text.strip()
-            if item_text.startswith(("F52944", "F52594", "3W045", "3W060", "10FR13", "10FR47")):
+            if ships_on_shipper_account(tds[0].text):
                 return True
         return False
     except Exception as e:
